@@ -69,6 +69,18 @@ impl Db {
         Ok(())
     }
 
+    pub fn find_blob_by_url(&self, url: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let row = conn
+            .query_row(
+                "SELECT sha256 FROM blobs WHERE url = ?1",
+                params![url],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
     pub fn insert_toolchain(
         &self,
         name: &str,

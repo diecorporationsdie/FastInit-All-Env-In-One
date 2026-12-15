@@ -1,8 +1,8 @@
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::cache::{Cache, ProgressFn};
+use crate::cache::{Cache, FetchedBlob, ProgressFn};
 use crate::db::Db;
 use crate::paths;
 use crate::recipe::{current_platform, RecipeRegistry};
@@ -60,15 +60,14 @@ impl Installer {
 
         let has_real_sha = !asset.sha256.is_empty() && asset.sha256 != "PLACEHOLDER";
         if !has_real_sha && !skip_verify {
-            bail!(
-                "В рецепте '{}' версия {} не заполнен sha256.\n\
-                 Запустите с --skip-verify, чтобы скачать без проверки.",
+            tracing::warn!(
+                "sha256 не указан для {}@{} — скачиваем без проверки",
                 name,
                 version
             );
         }
 
-        let expected_sha = if has_real_sha {
+        let expected_sha = if has_real_sha && !skip_verify {
             Some(asset.sha256.as_str())
         } else {
             None
@@ -103,6 +102,43 @@ impl Installer {
             install_dir,
             blob_sha256: blob.sha256,
         })
+    }
+
+    pub async fn cache_only(
+        &self,
+        name: &str,
+        version: Option<&str>,
+        progress: Option<ProgressFn>,
+    ) -> Result<FetchedBlob> {
+        let recipe = self
+            .registry
+            .get(name)
+            .ok_or_else(|| anyhow!("Рецепт '{}' не найден", name))?;
+        let version = match version {
+            Some(v) => v.to_string(),
+            None => recipe
+                .latest_version()
+                .ok_or_else(|| anyhow!("В рецепте '{}' не указано ни одной версии", name))?
+                .to_string(),
+        };
+        let platform = current_platform();
+        let asset = recipe
+            .asset_for_platform(&version, platform)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Нет ассета для '{}' версии {} на платформе {}",
+                    name,
+                    version,
+                    platform
+                )
+            })?;
+        let has_real_sha = !asset.sha256.is_empty() && asset.sha256 != "PLACEHOLDER";
+        let expected_sha = if has_real_sha {
+            Some(asset.sha256.as_str())
+        } else {
+            None
+        };
+        self.cache.fetch(&asset.url, expected_sha, progress).await
     }
 
     pub async fn uninstall(&self, name: &str, version: &str) -> Result<bool> {

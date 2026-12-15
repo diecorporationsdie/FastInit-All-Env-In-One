@@ -1,4 +1,3 @@
-// crates/tui/src/lib.rs
 use anyhow::Result;
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -25,7 +24,7 @@ use fastinit_core::installer::Installer;
 use fastinit_core::paths;
 use fastinit_core::probe::{probe_recipe, ProbeResult, Status};
 use fastinit_core::profile::Profile;
-use fastinit_core::recipe::RecipeRegistry;
+use fastinit_core::recipe::{current_platform, RecipeRegistry};
 
 const CYAN: Color = Color::Rgb(0, 255, 224);
 const MAGENTA: Color = Color::Rgb(255, 45, 149);
@@ -109,13 +108,13 @@ impl App {
         let onboarding_names = vec![
             "python".to_string(),
             "node".to_string(),
-            "rust".to_string(),
-            "git".to_string(),
+            "go".to_string(),
+            "deno".to_string(),
         ];
         let onboarding_selection = vec![true; onboarding_names.len()];
 
         Ok(Self {
-            screen: Screen::Dashboard,
+            screen: Screen::Toolchains,
             onboarding,
             onboarding_selection,
             onboarding_names,
@@ -161,9 +160,34 @@ impl App {
         }
     }
 
+    fn is_cached(&self, name: &str) -> bool {
+        let Some(recipe) = self.registry.get(name) else {
+            return false;
+        };
+        let Some(version) = recipe.latest_version() else {
+            return false;
+        };
+        let Some(asset) = recipe.asset_for_platform(version, current_platform()) else {
+            return false;
+        };
+        self.db
+            .find_blob_by_url(&asset.url)
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    fn is_in_system(&self, name: &str) -> bool {
+        self.probes
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| matches!(p.status, Status::Ok | Status::Outdated))
+            .unwrap_or(false)
+    }
+
     fn spawn_install(&mut self, name: String) {
         if self.installing.is_some() {
-            self.push_log("⏳ Уже идёт установка. Дождитесь окончания.".into());
+            self.push_log("⏳ Уже идёт операция. Дождитесь окончания.".into());
             return;
         }
         let (tx, rx) = mpsc::unbounded_channel();
@@ -194,6 +218,61 @@ impl App {
                         name: tc.name,
                         ok: true,
                         msg: format!("{} установлен ({})", tc.version, tc.install_dir.display()),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(InstallMsg::Done {
+                        name,
+                        ok: false,
+                        msg: format!("{}", e),
+                    });
+                }
+            }
+        });
+    }
+
+    fn spawn_cache(&mut self, name: String) {
+        if self.installing.is_some() {
+            self.push_log("⏳ Уже идёт операция. Дождитесь окончания.".into());
+            return;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.install_rx = Some(rx);
+        self.installing = Some(InstallProgress {
+            name: name.clone(),
+            downloaded: 0,
+            total: None,
+        });
+        self.push_log(format!("→ Кешируем {}", name));
+
+        let installer = self.installer.clone();
+        let name_clone = name.clone();
+        let tx_progress = tx.clone();
+        let progress: ProgressFn = Arc::new(move |downloaded, total| {
+            let _ = tx_progress.send(InstallMsg::Progress {
+                name: name_clone.clone(),
+                downloaded,
+                total,
+            });
+        });
+
+        tokio::spawn(async move {
+            let result = installer.cache_only(&name, None, Some(progress)).await;
+            match result {
+                Ok(blob) => {
+                    let preview = if blob.sha256.len() >= 12 {
+                        &blob.sha256[..12]
+                    } else {
+                        &blob.sha256[..]
+                    };
+                    let _ = tx.send(InstallMsg::Done {
+                        name,
+                        ok: true,
+                        msg: format!(
+                            "закешировано ({:.1} MB, sha256: {}…)",
+                            blob.size as f64 / 1_048_576.0,
+                            preview
+                        ),
                     });
                 }
                 Err(e) => {
@@ -374,21 +453,32 @@ async fn handle_enter(app: &mut App) -> Result<()> {
     match app.screen {
         Screen::Dashboard => {
             if let Some(p) = app.probes.get(app.dashboard_selected) {
-                if p.status == Status::Missing || p.status == Status::Outdated {
-                    let name = p.name.clone();
-                    app.spawn_install(name);
-                }
+                let name = p.name.clone();
+                smart_action(app, name);
             }
         }
         Screen::Toolchains => {
-            if let Some(name) = app.recipe_names.get(app.toolchains_selected) {
-                let name = name.clone();
-                app.spawn_install(name);
+            if let Some(name) = app.recipe_names.get(app.toolchains_selected).cloned() {
+                smart_action(app, name);
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+fn smart_action(app: &mut App, name: String) {
+    let in_system = app.is_in_system(&name);
+    let cached = app.is_cached(&name);
+
+    if in_system && cached {
+        app.push_log(format!("✅ {} — уже в системе и в кеше", name));
+    } else if in_system && !cached {
+        app.push_log(format!("💾 {} в системе, но не в кеше — кешируем", name));
+        app.spawn_cache(name);
+    } else {
+        app.spawn_install(name);
+    }
 }
 
 async fn handle_onboarding_key(app: &mut App, key: KeyEvent, step: OnboardingStep) -> Result<()> {
@@ -415,7 +505,7 @@ async fn handle_onboarding_key(app: &mut App, key: KeyEvent, step: OnboardingSte
                     .collect();
                 app.onboarding = Some(OnboardingStep::Done);
                 for name in to_install {
-                    if app.registry.get(&name).is_some() {
+                    if app.registry.get(&name).is_some() && !app.is_in_system(&name) {
                         app.spawn_install(name);
                     }
                 }
@@ -542,7 +632,7 @@ fn draw_dashboard(f: &mut Frame, app: &App, area: Rect) {
     };
     f.render_widget(Paragraph::new(status_line), chunks[0]);
 
-    let header = Row::new(vec!["", "Имя", "Статус", "Версия", "Рекомендуем", "Действие"])
+    let header = Row::new(vec!["", "Имя", "Версия", "Система", "Кеш", "Действие"])
         .style(Style::default().fg(CYAN).add_modifier(Modifier::BOLD))
         .bottom_margin(0);
 
@@ -557,11 +647,18 @@ fn draw_dashboard(f: &mut Frame, app: &App, area: Rect) {
                 Status::Missing => ("❌", MAGENTA),
                 Status::ProbeFailed => ("🔍", CYAN),
             };
-            let action = match p.status {
-                Status::Missing => "Установить",
-                Status::Outdated => "Обновить",
-                Status::Ok => "Готово",
-                Status::ProbeFailed => "—",
+            let cached = app.is_cached(&p.name);
+            let (cache_icon, cache_color) = if cached {
+                ("💾", LIME)
+            } else {
+                ("—", MUTED)
+            };
+            let action = if app.is_in_system(&p.name) && cached {
+                "✓ готово"
+            } else if app.is_in_system(&p.name) {
+                "кешировать"
+            } else {
+                "установить"
             };
             let style = if i == app.dashboard_selected {
                 Style::default().bg(BG_HIGHLIGHT).fg(CYAN).add_modifier(Modifier::BOLD)
@@ -569,11 +666,11 @@ fn draw_dashboard(f: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(TEXT)
             };
             Row::new(vec![
-                Cell::from(icon).style(Style::default().fg(color)),
+                Cell::from(if i == app.dashboard_selected { "▶" } else { " " }),
                 Cell::from(p.name.clone()),
-                Cell::from(format!("{:?}", p.status).to_lowercase()),
                 Cell::from(p.found_version.clone().unwrap_or_else(|| "—".into())),
-                Cell::from(p.recommended_version.clone().unwrap_or_else(|| "—".into())),
+                Cell::from(icon).style(Style::default().fg(color)),
+                Cell::from(cache_icon).style(Style::default().fg(cache_color)),
                 Cell::from(action),
             ])
             .style(style)
@@ -583,9 +680,9 @@ fn draw_dashboard(f: &mut Frame, app: &App, area: Rect) {
     let widths = [
         Constraint::Length(2),
         Constraint::Length(14),
-        Constraint::Length(10),
         Constraint::Length(12),
-        Constraint::Length(12),
+        Constraint::Length(8),
+        Constraint::Length(5),
         Constraint::Min(12),
     ];
     let table = Table::new(rows, widths)
@@ -667,38 +764,75 @@ fn draw_toolchains(f: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let items: Vec<ListItem> = app
+    let header = Row::new(vec!["", "Имя", "Версия", "Система", "Кеш", "Действие"])
+        .style(Style::default().fg(CYAN).add_modifier(Modifier::BOLD));
+
+    let rows: Vec<Row> = app
         .recipe_names
         .iter()
         .enumerate()
         .map(|(i, name)| {
             let recipe = app.registry.get(name);
-            let desc = recipe
-                .map(|r| r.meta.description.clone())
-                .unwrap_or_default();
             let ver = recipe
                 .and_then(|r| r.latest_version())
                 .unwrap_or("?")
                 .to_string();
+
+            let probe = app.probes.iter().find(|p| p.name == *name);
+            let (sys_icon, sys_color) = match probe.map(|p| p.status) {
+                Some(Status::Ok) => ("✅", LIME),
+                Some(Status::Outdated) => ("⚠️", AMBER),
+                Some(Status::Missing) => ("❌", MAGENTA),
+                Some(Status::ProbeFailed) => ("🔍", CYAN),
+                None => ("…", MUTED),
+            };
+
+            let cached = app.is_cached(name);
+            let (cache_icon, cache_color) = if cached {
+                ("💾", LIME)
+            } else {
+                ("—", MUTED)
+            };
+
+            let in_sys = app.is_in_system(name);
+            let action = if in_sys && cached {
+                "✓ готово"
+            } else if in_sys {
+                "кешировать"
+            } else {
+                "установить"
+            };
+
             let style = if i == app.toolchains_selected {
                 Style::default().bg(BG_HIGHLIGHT).fg(CYAN).add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(TEXT)
             };
-            ListItem::new(Line::from(vec![
-                Span::styled(format!("{:14}", name), Style::default().fg(CYAN)),
-                Span::styled(format!(" {:8} ", ver), Style::default().fg(LIME)),
-                Span::styled(desc, Style::default().fg(MUTED)),
-            ]))
+
+            Row::new(vec![
+                Cell::from(if i == app.toolchains_selected { "▶" } else { " " }),
+                Cell::from(name.clone()),
+                Cell::from(ver),
+                Cell::from(sys_icon).style(Style::default().fg(sys_color)),
+                Cell::from(cache_icon).style(Style::default().fg(cache_color)),
+                Cell::from(action),
+            ])
             .style(style)
         })
         .collect();
 
-    let list = List::new(items).block(
-        Block::default()
-            .borders(Borders::NONE),
-    );
-    f.render_widget(list, inner);
+    let widths = [
+        Constraint::Length(2),
+        Constraint::Length(14),
+        Constraint::Length(10),
+        Constraint::Length(8),
+        Constraint::Length(5),
+        Constraint::Min(12),
+    ];
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(Block::default().borders(Borders::NONE));
+    f.render_widget(table, inner);
 }
 
 fn draw_settings(f: &mut Frame, app: &App, area: Rect) {
@@ -768,7 +902,7 @@ fn draw_log(f: &mut Frame, app: &App, area: Rect) {
                 LIME
             } else if s.starts_with("❌") {
                 MAGENTA
-            } else if s.starts_with("→") {
+            } else if s.starts_with("→") || s.starts_with("💾") {
                 CYAN
             } else if s.starts_with("⏳") {
                 AMBER
@@ -788,7 +922,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             .map(|t| if t > 0 { (p.downloaded as f64 / t as f64 * 100.0) as u16 } else { 0 })
             .unwrap_or(0);
         let text = format!(
-            "⏳ Установка {} · {}% · {:.1} MB",
+            "⏳ {} · {}% · {:.1} MB",
             p.name,
             pct,
             p.downloaded as f64 / 1_048_576.0
@@ -806,7 +940,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             Span::styled("↑↓ ", Style::default().fg(CYAN)),
             Span::raw("навигация · "),
             Span::styled("Enter ", Style::default().fg(CYAN)),
-            Span::raw("действие · "),
+            Span::raw("умное действие · "),
             Span::styled("r ", Style::default().fg(CYAN)),
             Span::raw("проверить · "),
             Span::styled("q ", Style::default().fg(CYAN)),
@@ -872,14 +1006,9 @@ fn draw_onboarding(f: &mut Frame, app: &App, step: OnboardingStep) {
                 let checked = app.onboarding_selection.get(i).copied().unwrap_or(false);
                 let mark = if checked { "✅" } else { "☐" };
                 let color = if checked { LIME } else { MUTED };
-                let installed = app
-                    .probes
-                    .iter()
-                    .find(|p| p.name == *name)
-                    .map(|p| p.status == Status::Ok)
-                    .unwrap_or(false);
+                let installed = app.is_in_system(name);
                 let extra = if installed {
-                    Span::styled("  (уже есть)", Style::default().fg(CYAN))
+                    Span::styled("  (уже есть в системе)", Style::default().fg(CYAN))
                 } else {
                     Span::raw("")
                 };

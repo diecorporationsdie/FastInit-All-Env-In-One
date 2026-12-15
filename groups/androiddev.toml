@@ -1,0 +1,4 @@
+name = "androiddev"
+display_name = "Android-разработка"
+description = "Android SDK command-line tools (sdkmanager, adb)"
+toolchains = ["android-cmdline-tools"]

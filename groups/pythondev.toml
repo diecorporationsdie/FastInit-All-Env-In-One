@@ -1,0 +1,4 @@
+name = "pythondev"
+display_name = "Python-разработка"
+description = "Python и сверхбыстрый менеджер uv"
+toolchains = ["python", "uv"]

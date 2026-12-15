@@ -7,6 +7,7 @@ use fastinit_core::cache::{Cache, ProgressFn};
 use fastinit_core::config::Config;
 use fastinit_core::db::Db;
 use fastinit_core::env_detect::{detect, Environment};
+use fastinit_core::group::{delete_user_group, save_user_group, Group, GroupRegistry};
 use fastinit_core::installer::Installer;
 use fastinit_core::paths;
 use fastinit_core::probe::{probe_recipe, Status};
@@ -76,6 +77,11 @@ enum Commands {
         #[command(subcommand)]
         sub: ProfileCmd,
     },
+    /// Управление группами тулчейнов
+    Group {
+        #[command(subcommand)]
+        sub: GroupCmd,
+    },
     /// Показать информацию о среде (для отладки)
     Info,
 }
@@ -107,6 +113,32 @@ enum ProfileCmd {
         shell: Option<String>,
     },
     Use { name: String },
+}
+
+#[derive(Subcommand)]
+enum GroupCmd {
+    /// Показать все группы
+    List,
+    /// Показать содержимое группы
+    Show { name: String },
+    /// Создать пользовательскую группу
+    Create { name: String },
+    /// Добавить тулчейн в группу
+    Add { group: String, tool: String },
+    /// Убрать тулчейн из группы
+    Remove { group: String, tool: String },
+    /// Удалить пользовательскую группу
+    Delete { name: String },
+    /// Установить всё отсутствующее в группе
+    Install {
+        name: String,
+        #[arg(long)]
+        skip_verify: bool,
+    },
+    /// Закешировать всё, чего нет в кеше
+    Cache { name: String },
+    /// Проверить группу (прогнать probe по всем тулчейнам)
+    Check { name: String },
 }
 
 #[tokio::main]
@@ -155,6 +187,7 @@ async fn main() -> Result<()> {
             cmd_add(cache, spec, name, url, version).await
         }
         Commands::Profile { sub } => cmd_profile(sub),
+        Commands::Group { sub } => cmd_group(sub, cache, db, registry, installer).await,
         Commands::Info => cmd_info(),
     }
 }
@@ -172,7 +205,7 @@ async fn dispatch_ui(ui_flag: &str) -> Result<()> {
         Environment::Ci | Environment::Server => {
             Cli::command().print_help()?;
             println!();
-            println!("Доступные команды: check, install, list, uninstall, add, profile, cache, recipes, info");
+            println!("Доступные команды: check, install, list, uninstall, add, profile, group, cache, recipes, info");
             Ok(())
         }
     }
@@ -619,5 +652,292 @@ fn cmd_profile_add(profile_name: String, tool_spec: String) -> Result<()> {
         "✅ {}@{} добавлен в профиль '{}'",
         tool, version, profile_name
     );
+    Ok(())
+}
+
+async fn cmd_group(
+    sub: GroupCmd,
+    cache: Arc<Cache>,
+    db: Arc<Db>,
+    registry: Arc<RecipeRegistry>,
+    installer: Installer,
+) -> Result<()> {
+    match sub {
+        GroupCmd::List => {
+            let groups = GroupRegistry::load()?;
+            if groups.names().is_empty() {
+                println!("Групп нет.");
+                return Ok(());
+            }
+            for g in groups.iter() {
+                let src = g
+                    .source
+                    .clone()
+                    .unwrap_or_else(|| "builtin".to_string());
+                println!(
+                    "{:18} [{}]  ({} тулчейнов) — {}",
+                    g.name,
+                    src,
+                    g.toolchains.len(),
+                    g.display_name
+                );
+            }
+        }
+        GroupCmd::Show { name } => {
+            let groups = GroupRegistry::load()?;
+            let Some(g) = groups.get(&name) else {
+                return Err(anyhow!("Группа '{}' не найдена", name));
+            };
+            println!("Группа:        {} ({})", g.display_name, g.name);
+            println!("Источник:      {}", g.source.as_deref().unwrap_or("?"));
+            if !g.description.is_empty() {
+                println!("Описание:      {}", g.description);
+            }
+            println!("Тулчейны:");
+            if g.toolchains.is_empty() {
+                println!("  (пусто)");
+            } else {
+                for tool in &g.toolchains {
+                    println!("  · {}", tool);
+                }
+            }
+        }
+        GroupCmd::Create { name } => {
+            let groups = GroupRegistry::load()?;
+            if groups.get(&name).is_some() {
+                return Err(anyhow!("Группа '{}' уже существует", name));
+            }
+            let g = Group {
+                name: name.clone(),
+                display_name: name.clone(),
+                description: String::new(),
+                source: Some("user".to_string()),
+                toolchains: Vec::new(),
+            };
+            save_user_group(&g)?;
+            println!("✅ Группа '{}' создана", name);
+            println!();
+            println!("Добавить тулчейн:");
+            println!("    fastinit group add {} python", name);
+        }
+        GroupCmd::Add { group, tool } => {
+            if registry.get(&tool).is_none() {
+                return Err(anyhow!(
+                    "Рецепт '{}' не найден. Добавьте его через `fastinit add`.",
+                    tool
+                ));
+            }
+            let groups = GroupRegistry::load()?;
+            if groups.is_builtin(&group) {
+                return Err(anyhow!(
+                    "Группа '{}' встроенная — её нельзя менять. Создайте копию через `fastinit group create <name>`.",
+                    group
+                ));
+            }
+            let mut g = match groups.get(&group).cloned() {
+                Some(g) => g,
+                None => Group {
+                    name: group.clone(),
+                    display_name: group.clone(),
+                    description: String::new(),
+                    source: Some("user".to_string()),
+                    toolchains: Vec::new(),
+                },
+            };
+            if !g.toolchains.contains(&tool) {
+                g.toolchains.push(tool.clone());
+                save_user_group(&g)?;
+                println!("✅ {} добавлен в группу '{}'", tool, group);
+            } else {
+                println!("Тулчейн '{}' уже в группе '{}'", tool, group);
+            }
+        }
+        GroupCmd::Remove { group, tool } => {
+            let groups = GroupRegistry::load()?;
+            if groups.is_builtin(&group) {
+                return Err(anyhow!(
+                    "Группа '{}' встроенная — её нельзя менять.",
+                    group
+                ));
+            }
+            let Some(mut g) = groups.get(&group).cloned() else {
+                return Err(anyhow!("Группа '{}' не найдена", group));
+            };
+            let before = g.toolchains.len();
+            g.toolchains.retain(|t| t != &tool);
+            if g.toolchains.len() < before {
+                save_user_group(&g)?;
+                println!("✅ {} удалён из группы '{}'", tool, group);
+            } else {
+                println!("Тулчейн '{}' не найден в группе '{}'", tool, group);
+            }
+        }
+        GroupCmd::Delete { name } => {
+            let groups = GroupRegistry::load()?;
+            if groups.is_builtin(&name) {
+                return Err(anyhow!(
+                    "Группа '{}' встроенная — её нельзя удалить.",
+                    name
+                ));
+            }
+            if delete_user_group(&name)? {
+                println!("✅ Группа '{}' удалена", name);
+            } else {
+                println!("Пользовательская группа '{}' не найдена", name);
+            }
+        }
+        GroupCmd::Install { name, skip_verify } => {
+            let groups = GroupRegistry::load()?;
+            let Some(g) = groups.get(&name).cloned() else {
+                return Err(anyhow!("Группа '{}' не найдена", name));
+            };
+            let mut to_install: Vec<String> = Vec::new();
+            for tool in &g.toolchains {
+                let Some(recipe) = registry.get(tool) else {
+                    println!("⚠️  Рецепт '{}' не найден — пропускаем", tool);
+                    continue;
+                };
+                let res = probe_recipe(recipe).await;
+                match res.status {
+                    Status::Missing => to_install.push(tool.clone()),
+                    Status::Outdated => {
+                        println!("⚠️  {} устарел — обновим", tool);
+                        to_install.push(tool.clone());
+                    }
+                    Status::Ok => println!("✅ {} уже в системе", tool),
+                    Status::ProbeFailed => println!("🔍 {} — не удалось проверить", tool),
+                }
+            }
+            if to_install.is_empty() {
+                println!();
+                println!("✅ Группа '{}' уже готова", name);
+                return Ok(());
+            }
+            println!();
+            println!("→ Установка: {}", to_install.join(", "));
+            cmd_install(installer, registry, to_install, skip_verify).await?;
+        }
+        GroupCmd::Cache { name } => {
+            let groups = GroupRegistry::load()?;
+            let Some(g) = groups.get(&name).cloned() else {
+                return Err(anyhow!("Группа '{}' не найдена", name));
+            };
+            let mut need: Vec<String> = Vec::new();
+            for tool in &g.toolchains {
+                let Some(recipe) = registry.get(tool) else {
+                    println!("⚠️  Рецепт '{}' не найден — пропускаем", tool);
+                    continue;
+                };
+                let Some(version) = recipe.latest_version() else {
+                    continue;
+                };
+                let Some(asset) = recipe.asset_for_platform(version, current_platform()) else {
+                    println!("⚠️  {} — нет ассета для платформы", tool);
+                    continue;
+                };
+                if db.find_blob_by_url(&asset.url)?.is_some() {
+                    println!("💾 {} уже в кеше", tool);
+                } else {
+                    need.push(tool.clone());
+                }
+            }
+            if need.is_empty() {
+                println!();
+                println!("✅ Группа '{}' уже полностью в кеше", name);
+                return Ok(());
+            }
+            println!();
+            println!("→ Кешируем: {}", need.join(", "));
+            let progress: ProgressFn = Arc::new(|downloaded, total| match total {
+                Some(t) if t > 0 => {
+                    let pct = (downloaded as f64 / t as f64 * 100.0) as u32;
+                    eprint!(
+                        "\r  скачивание... {}%  ({:.1} MB / {:.1} MB)   ",
+                        pct,
+                        downloaded as f64 / 1_048_576.0,
+                        t as f64 / 1_048_576.0,
+                    );
+                }
+                _ => {
+                    eprint!(
+                        "\r  скачивание... {:.1} MB   ",
+                        downloaded as f64 / 1_048_576.0,
+                    );
+                }
+            });
+            let mut failed = 0;
+            for tool in need {
+                println!("\n→ Кешируем {}", tool);
+                match installer.cache_only(&tool, None, Some(progress.clone())).await {
+                    Ok(blob) => {
+                        eprintln!();
+                        println!(
+                            "✅ {} ({:.2} MB, sha256: {}…)",
+                            tool,
+                            blob.size as f64 / 1_048_576.0,
+                            &blob.sha256[..blob.sha256.len().min(12)]
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!();
+                        eprintln!("❌ {}: {}", tool, e);
+                        failed += 1;
+                    }
+                }
+            }
+            let _ = cache;
+            if failed > 0 {
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                std::process::exit(1);
+            }
+        }
+        GroupCmd::Check { name } => {
+            let groups = GroupRegistry::load()?;
+            let Some(g) = groups.get(&name).cloned() else {
+                return Err(anyhow!("Группа '{}' не найдена", name));
+            };
+            println!("Группа: {} ({})", g.display_name, g.name);
+            println!();
+            let mut ready = 0;
+            let mut missing = 0;
+            for tool in &g.toolchains {
+                let Some(recipe) = registry.get(tool) else {
+                    println!("🔍 {:22} рецепт не найден", tool);
+                    continue;
+                };
+                let res = probe_recipe(recipe).await;
+                let icon = match res.status {
+                    Status::Ok => {
+                        ready += 1;
+                        "✅"
+                    }
+                    Status::Outdated => {
+                        ready += 1;
+                        "⚠️"
+                    }
+                    Status::Missing => {
+                        missing += 1;
+                        "❌"
+                    }
+                    Status::ProbeFailed => "🔍",
+                };
+                let ver = res.found_version.as_deref().unwrap_or("—");
+                println!("{} {:22} {}", icon, tool, ver);
+            }
+            println!();
+            println!(
+                "Готово: {}/{}  ·  Отсутствует: {}",
+                ready,
+                g.toolchains.len(),
+                missing
+            );
+            if missing > 0 {
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                std::process::exit(1);
+            }
+        }
+    }
     Ok(())
 }

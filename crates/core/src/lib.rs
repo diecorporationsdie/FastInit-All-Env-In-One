@@ -3,6 +3,7 @@ pub mod cache;
 pub mod config;
 pub mod db;
 pub mod env_detect;
+pub mod group;
 pub mod installer;
 pub mod paths;
 pub mod probe;

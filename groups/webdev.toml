@@ -1,0 +1,4 @@
+name = "webdev"
+display_name = "Web-разработка"
+description = "Node.js, Deno, Bun и пакетный менеджер uv"
+toolchains = ["node", "deno", "bun", "uv"]

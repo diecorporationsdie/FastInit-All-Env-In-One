@@ -1,0 +1,4 @@
+name = "nativedev"
+display_name = "Нативная разработка"
+description = "CMake, Ninja и Zig для C/C++ проектов"
+toolchains = ["cmake", "ninja", "zig"]

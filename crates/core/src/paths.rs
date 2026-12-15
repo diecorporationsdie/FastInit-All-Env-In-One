@@ -23,6 +23,10 @@ pub fn profiles_dir() -> Result<PathBuf> {
     Ok(fastinit_home()?.join("profiles"))
 }
 
+pub fn groups_dir() -> Result<PathBuf> {
+    Ok(fastinit_home()?.join("groups"))
+}
+
 pub fn downloads_dir() -> Result<PathBuf> {
     Ok(fastinit_home()?.join("downloads"))
 }

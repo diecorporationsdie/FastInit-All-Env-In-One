@@ -1,0 +1,52 @@
+[meta]
+name = "deno"
+display_name = "Deno"
+description = "Secure JavaScript/TypeScript runtime"
+homepage = "https://deno.land"
+
+[probe]
+commands = ["deno --version"]
+version_regex = "deno (\\d+\\.\\d+\\.\\d+)"
+min_version = "1.40.0"
+
+path_prepend = [
+    "{install_dir}",
+]
+
+[env]
+DENO_DIR = "{install_dir}/_denocache"
+
+[[versions."1.46.0".asset]]
+platform = "linux-x86_64"
+url = "https://github.com/denoland/deno/releases/download/v1.46.0/deno-x86_64-unknown-linux-gnu.zip"
+sha256 = "PLACEHOLDER"
+archive = "zip"
+strip_root = ""
+
+[[versions."1.46.0".asset]]
+platform = "linux-aarch64"
+url = "https://github.com/denoland/deno/releases/download/v1.46.0/deno-aarch64-unknown-linux-gnu.zip"
+sha256 = "PLACEHOLDER"
+archive = "zip"
+strip_root = ""
+
+[[versions."1.46.0".asset]]
+platform = "darwin-x86_64"
+url = "https://github.com/denoland/deno/releases/download/v1.46.0/deno-x86_64-apple-darwin.zip"
+sha256 = "PLACEHOLDER"
+archive = "zip"
+strip_root = ""
+
+[[versions."1.46.0".asset]]
+platform = "darwin-aarch64"
+url = "https://github.com/denoland/deno/releases/download/v1.46.0/deno-aarch64-apple-darwin.zip"
+sha256 = "PLACEHOLDER"
+archive = "zip"
+strip_root = ""
+
+[[versions."1.46.0".asset]]
+platform = "windows-x86_64"
+url = "https://github.com/denoland/deno/releases/download/v1.46.0/deno-x86_64-pc-windows-msvc.zip"
+sha256 = "PLACEHOLDER"
+archive = "zip"
+strip_root = ""

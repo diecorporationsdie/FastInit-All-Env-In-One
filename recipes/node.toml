@@ -1,0 +1,54 @@
+# recipes/node.toml
+[meta]
+name = "node"
+display_name = "Node.js"
+description = "JavaScript runtime"
+homepage = "https://nodejs.org"
+
+[probe]
+commands = ["node --version"]
+version_regex = "v(\\d+\\.\\d+\\.\\d+)"
+min_version = "18.0.0"
+
+path_prepend = [
+    "{install_dir}/bin",
+    "{install_dir}",
+]
+
+[env]
+NPM_CONFIG_CACHE = "{install_dir}/_npmcache"
+
+[[versions."20.11.0".asset]]
+platform = "linux-x86_64"
+url = "https://nodejs.org/dist/v20.11.0/node-v20.11.0-linux-x64.tar.xz"
+sha256 = "PLACEHOLDER"
+archive = "tar.xz"
+strip_root = "node-v20.11.0-linux-x64"
+
+[[versions."20.11.0".asset]]
+platform = "linux-aarch64"
+url = "https://nodejs.org/dist/v20.11.0/node-v20.11.0-linux-arm64.tar.xz"
+sha256 = "PLACEHOLDER"
+archive = "tar.xz"
+strip_root = "node-v20.11.0-linux-arm64"
+
+[[versions."20.11.0".asset]]
+platform = "darwin-x86_64"
+url = "https://nodejs.org/dist/v20.11.0/node-v20.11.0-darwin-x64.tar.gz"
+sha256 = "PLACEHOLDER"
+archive = "tar.gz"
+strip_root = "node-v20.11.0-darwin-x64"
+
+[[versions."20.11.0".asset]]
+platform = "darwin-aarch64"
+url = "https://nodejs.org/dist/v20.11.0/node-v20.11.0-darwin-arm64.tar.gz"
+sha256 = "PLACEHOLDER"
+archive = "tar.gz"
+strip_root = "node-v20.11.0-darwin-arm64"
+
+[[versions."20.11.0".asset]]
+platform = "windows-x86_64"
+url = "https://nodejs.org/dist/v20.11.0/node-v20.11.0-win-x64.zip"
+sha256 = "PLACEHOLDER"
+archive = "zip"
+strip_root = "node-v20.11.0-win-x64"

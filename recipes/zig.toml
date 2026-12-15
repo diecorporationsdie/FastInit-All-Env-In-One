@@ -1,0 +1,49 @@
+[meta]
+name = "zig"
+display_name = "Zig"
+description = "Zig compiler and C toolchain"
+homepage = "https://ziglang.org"
+
+[probe]
+commands = ["zig version"]
+version_regex = "(\\d+\\.\\d+\\.\\d+)"
+min_version = "0.13.0"
+
+path_prepend = [
+    "{install_dir}",
+]
+
+[[versions."0.13.0".asset]]
+platform = "linux-x86_64"
+url = "https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz"
+sha256 = "PLACEHOLDER"
+archive = "tar.xz"
+strip_root = "zig-linux-x86_64-0.13.0"
+
+[[versions."0.13.0".asset]]
+platform = "linux-aarch64"
+url = "https://ziglang.org/download/0.13.0/zig-linux-aarch64-0.13.0.tar.xz"
+sha256 = "PLACEHOLDER"
+archive = "tar.xz"
+strip_root = "zig-linux-aarch64-0.13.0"
+
+[[versions."0.13.0".asset]]
+platform = "darwin-x86_64"
+url = "https://ziglang.org/download/0.13.0/zig-macos-x86_64-0.13.0.tar.xz"
+sha256 = "PLACEHOLDER"
+archive = "tar.xz"
+strip_root = "zig-macos-x86_64-0.13.0"
+
+[[versions."0.13.0".asset]]
+platform = "darwin-aarch64"
+url = "https://ziglang.org/download/0.13.0/zig-macos-aarch64-0.13.0.tar.xz"
+sha256 = "PLACEHOLDER"
+archive = "tar.xz"
+strip_root = "zig-macos-aarch64-0.13.0"
+
+[[versions."0.13.0".asset]]
+platform = "windows-x86_64"
+url = "https://ziglang.org/download/0.13.0/zig-windows-x86_64-0.13.0.zip"
+sha256 = "PLACEHOLDER"
+archive = "zip"
+strip_root = "zig-windows-x86_64-0.13.0"

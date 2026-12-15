@@ -1,0 +1,548 @@
+use anyhow::{anyhow, Result};
+use clap::{CommandFactory, Parser, Subcommand};
+use std::io::IsTerminal;
+use std::sync::Arc;
+
+use fastinit_core::add::{add_from_url, delete_user_recipe, user_recipe_path, AddOptions};
+use fastinit_core::cache::{Cache, ProgressFn};
+use fastinit_core::config::Config;
+use fastinit_core::db::Db;
+use fastinit_core::installer::Installer;
+use fastinit_core::paths;
+use fastinit_core::probe::{probe_recipe, Status};
+use fastinit_core::profile::Profile;
+use fastinit_core::recipe::RecipeRegistry;
+use fastinit_core::shell::{render_env_script, Shell};
+
+#[derive(Parser)]
+#[command(name = "fastinit", version, about = "fastinit — окружение за один запуск")]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Открыть интерактивный UI
+    Fasty,
+    /// Проверить, что установлено в системе
+    Check {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Установить тулчейн(ы)
+    Install {
+        names: Vec<String>,
+        #[arg(long)]
+        skip_verify: bool,
+    },
+    /// Показать установленные тулчейны
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Удалить тулчейн
+    Uninstall { name: String, version: String },
+    /// Управление кешем
+    Cache {
+        #[command(subcommand)]
+        sub: CacheCmd,
+    },
+    /// Рецепты
+    Recipes {
+        #[command(subcommand)]
+        sub: RecipesCmd,
+    },
+    /// Добавить пользовательский тулчейн (name=url или --name X --url Y)
+    Add {
+        spec: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        version: Option<String>,
+    },
+    /// Управление профилями
+    Profile {
+        #[command(subcommand)]
+        sub: ProfileCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum CacheCmd {
+    Stats,
+    Gc,
+}
+
+#[derive(Subcommand)]
+enum RecipesCmd {
+    List,
+    Show { name: String },
+    Edit { name: String },
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
+enum ProfileCmd {
+    Create { name: String },
+    List,
+    Show { name: String },
+    Add { profile: String, tool: String },
+    Remove { profile: String, tool: String },
+    Env {
+        name: String,
+        #[arg(long)]
+        shell: Option<String>,
+    },
+    Use { name: String },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let env_filter = std::env::var("FASTINIT_LOG")
+        .ok()
+        .and_then(|s| tracing_subscriber::EnvFilter::try_new(&s).ok())
+        .unwrap_or_else(|| tracing_subscriber::EnvFilter::new("warn"));
+    tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_target(false)
+        .init();
+
+    let cli = Cli::parse();
+
+    if cli.command.is_none() {
+        if std::io::stdout().is_terminal() {
+            return fastinit_tui::run().await;
+        } else {
+            Cli::command().print_help()?;
+            return Ok(());
+        }
+    }
+
+    let db_path = paths::db_path()?;
+    let db = Arc::new(Db::open(&db_path)?);
+    let cache = Arc::new(Cache::new(db.clone())?);
+    let registry = Arc::new(RecipeRegistry::load()?);
+    let installer = Installer::new(cache.clone(), db.clone(), registry.clone());
+
+    match cli.command.unwrap() {
+        Commands::Fasty => fastinit_tui::run().await,
+        Commands::Check { json } => cmd_check(registry, json).await,
+        Commands::Install { names, skip_verify } => {
+            cmd_install(installer, registry, names, skip_verify).await
+        }
+        Commands::List { json } => cmd_list(db, json),
+        Commands::Uninstall { name, version } => {
+            cmd_uninstall(installer, &name, &version).await
+        }
+        Commands::Cache { sub } => cmd_cache(sub, cache, db),
+        Commands::Recipes { sub } => cmd_recipes(sub, registry),
+        Commands::Add { spec, name, url, version } => {
+            cmd_add(cache, spec, name, url, version).await
+        }
+        Commands::Profile { sub } => cmd_profile(sub),
+    }
+}
+
+async fn cmd_check(registry: Arc<RecipeRegistry>, json: bool) -> Result<()> {
+    let mut results = Vec::new();
+    for recipe in registry.iter() {
+        results.push(probe_recipe(recipe).await);
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&results)?);
+        if results.iter().any(|r| r.status == Status::Missing) {
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            std::process::exit(1);
+        }
+    } else {
+        for r in &results {
+            let icon = match r.status {
+                Status::Ok => "✅",
+                Status::Outdated => "⚠️",
+                Status::Missing => "❌",
+                Status::ProbeFailed => "🔍",
+            };
+            let ver = r.found_version.as_deref().unwrap_or("—");
+            let rec = r.recommended_version.as_deref().unwrap_or("—");
+            println!("{} {:14} {}  (рекомендуем {})", icon, r.name, ver, rec);
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_install(
+    installer: Installer,
+    registry: Arc<RecipeRegistry>,
+    specs: Vec<String>,
+    skip_verify: bool,
+) -> Result<()> {
+    let to_install: Vec<(String, Option<String>)> = if specs.is_empty() {
+        let mut out = Vec::new();
+        for recipe in registry.iter() {
+            let res = probe_recipe(recipe).await;
+            if res.status == Status::Missing {
+                out.push((recipe.meta.name.clone(), None));
+            }
+        }
+        out
+    } else {
+        specs
+            .into_iter()
+            .map(|s| match s.split_once('@') {
+                Some((n, v)) => (n.to_string(), Some(v.to_string())),
+                None => (s, None),
+            })
+            .collect()
+    };
+
+    if to_install.is_empty() {
+        println!("✅ Всё уже установлено.");
+        return Ok(());
+    }
+
+    let progress: ProgressFn = Arc::new(|downloaded, total| match total {
+        Some(t) if t > 0 => {
+            let pct = (downloaded as f64 / t as f64 * 100.0) as u32;
+            eprint!(
+                "\r  скачивание... {}%  ({:.1} MB / {:.1} MB)   ",
+                pct,
+                downloaded as f64 / 1_048_576.0,
+                t as f64 / 1_048_576.0,
+            );
+        }
+        _ => {
+            eprint!(
+                "\r  скачивание... {:.1} MB   ",
+                downloaded as f64 / 1_048_576.0,
+            );
+        }
+    });
+
+    let mut failed = 0;
+    for (name, version) in to_install {
+        println!("\n→ Устанавливаем {}", name);
+        match installer
+            .install(&name, version.as_deref(), Some(progress.clone()), skip_verify)
+            .await
+        {
+            Ok(tc) => {
+                eprintln!();
+                println!(
+                    "✅ {} {} установлен в {}",
+                    tc.name,
+                    tc.version,
+                    tc.install_dir.display()
+                );
+                if tc.blob_sha256.len() == 64 {
+                    println!("   sha256: {}", tc.blob_sha256);
+                }
+            }
+            Err(e) => {
+                eprintln!();
+                eprintln!("❌ Не удалось установить {}: {}", name, e);
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn cmd_list(db: Arc<Db>, json: bool) -> Result<()> {
+    let rows = db.list_toolchains()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else if rows.is_empty() {
+        println!("Пока ничего не установлено. Запустите `fastinit install`.");
+    } else {
+        for r in rows {
+            println!("{} {} — {}", r.name, r.version, r.install_path);
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_uninstall(installer: Installer, name: &str, version: &str) -> Result<()> {
+    if installer.uninstall(name, version).await? {
+        println!("Удалён {} {}", name, version);
+    } else {
+        println!("Не найдено: {} {}", name, version);
+    }
+    Ok(())
+}
+
+fn cmd_cache(sub: CacheCmd, cache: Arc<Cache>, db: Arc<Db>) -> Result<()> {
+    match sub {
+        CacheCmd::Stats => {
+            let blobs = db.all_blobs()?;
+            let total: i64 = blobs.iter().map(|(_, s)| *s).sum();
+            println!("Файлов в кеше: {}", blobs.len());
+            println!("Размер: {:.2} MB", total as f64 / 1_048_576.0);
+            println!("Директория: {}", cache.root().display());
+        }
+        CacheCmd::Gc => {
+            let report = cache.gc(&db)?;
+            println!(
+                "Удалено {} файлов, освобождено {:.2} MB",
+                report.removed,
+                report.freed_bytes as f64 / 1_048_576.0
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_recipes(sub: RecipesCmd, registry: Arc<RecipeRegistry>) -> Result<()> {
+    match sub {
+        RecipesCmd::List => {
+            for name in registry.names() {
+                let src = registry
+                    .get(&name)
+                    .and_then(|r| r.meta.source.clone())
+                    .unwrap_or_else(|| "builtin".to_string());
+                println!("{} [{}]", name, src);
+            }
+        }
+        RecipesCmd::Show { name } => {
+            let raw = registry
+                .get_raw(&name)
+                .ok_or_else(|| anyhow!("Рецепт '{}' не найден", name))?;
+            println!("{}", raw);
+        }
+        RecipesCmd::Edit { name } => {
+            let path = user_recipe_path(&name)?;
+            if !path.exists() {
+                return Err(anyhow!(
+                    "Пользовательский рецепт '{}' не найден. Встроенные рецепты не редактируются.",
+                    name
+                ));
+            }
+            let editor = std::env::var("EDITOR")
+                .or_else(|_| std::env::var("VISUAL"))
+                .unwrap_or_else(|_| "nano".to_string());
+            let status = std::process::Command::new(&editor).arg(&path).status()?;
+            if !status.success() {
+                return Err(anyhow!("Редактор {} завершился с ошибкой", editor));
+            }
+            println!("Рецепт '{}' обновлён: {}", name, path.display());
+        }
+        RecipesCmd::Remove { name } => {
+            if delete_user_recipe(&name)? {
+                println!("Рецепт '{}' удалён", name);
+            } else {
+                println!("Пользовательский рецепт '{}' не найден (встроенные не удаляются)", name);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_add(
+    cache: Arc<Cache>,
+    spec: Option<String>,
+    name: Option<String>,
+    url: Option<String>,
+    version: Option<String>,
+) -> Result<()> {
+    let (n, u) = match (spec, name, url) {
+        (Some(s), None, None) => {
+            let Some((a, b)) = s.split_once('=') else {
+                return Err(anyhow!("Формат: name=url или --name X --url Y"));
+            };
+            (a.to_string(), b.to_string())
+        }
+        (None, Some(n), Some(u)) => (n, u),
+        _ => return Err(anyhow!("Укажите name=url или --name X --url Y")),
+    };
+
+    println!("→ Добавляем {} из {}", n, u);
+    if u.contains("github.com/") && !u.contains("/releases/") && !u.ends_with(".zip") && !u.ends_with(".tar.gz") && !u.ends_with(".tar.xz") {
+        println!("   GitHub-репозиторий: ищем latest release...");
+    }
+
+    let progress: ProgressFn = Arc::new(|downloaded, total| match total {
+        Some(t) if t > 0 => {
+            let pct = (downloaded as f64 / t as f64 * 100.0) as u32;
+            eprint!(
+                "\r   скачивание... {}%  ({:.1} MB / {:.1} MB)   ",
+                pct,
+                downloaded as f64 / 1_048_576.0,
+                t as f64 / 1_048_576.0,
+            );
+        }
+        _ => {
+            eprint!(
+                "\r   скачивание... {:.1} MB   ",
+                downloaded as f64 / 1_048_576.0,
+            );
+        }
+    });
+
+    let outcome = add_from_url(
+        AddOptions {
+            name: n,
+            url: u,
+            version,
+        },
+        &cache,
+        Some(progress),
+    )
+    .await?;
+
+    eprintln!();
+    println!("✅ Рецепт '{}' добавлен", outcome.recipe_name);
+    println!("   Версия:    {}", outcome.version);
+    println!("   URL:       {}", outcome.asset_url);
+    println!("   SHA-256:   {}", outcome.sha256);
+    println!(
+        "   Размер:    {:.2} MB",
+        outcome.downloaded_size as f64 / 1_048_576.0
+    );
+    if let Some(sr) = &outcome.strip_root {
+        if !sr.is_empty() {
+            println!("   strip_root: {}", sr);
+        }
+    }
+    println!("   Файл:      {}", outcome.recipe_path.display());
+    if outcome.from_cache {
+        println!("   (взято из кеша — без скачивания)");
+    }
+    println!();
+    println!(
+        "Установить: fastinit install {}",
+        outcome.recipe_name
+    );
+    Ok(())
+}
+
+fn cmd_profile(sub: ProfileCmd) -> Result<()> {
+    match sub {
+        ProfileCmd::Create { name } => {
+            if Profile::load(&name)?.is_some() {
+                return Err(anyhow!("Профиль '{}' уже существует", name));
+            }
+            Profile::create_empty(&name)?;
+            println!("✅ Профиль '{}' создан", name);
+            println!();
+            println!("Добавить тулчейн:");
+            println!("    fastinit profile add {} python", name);
+        }
+        ProfileCmd::List => {
+            let list = Profile::list()?;
+            if list.is_empty() {
+                println!("Профилей нет. Создайте: fastinit profile create default");
+            } else {
+                for name in list {
+                    println!("{}", name);
+                }
+            }
+        }
+        ProfileCmd::Show { name } => {
+            let Some(p) = Profile::load(&name)? else {
+                return Err(anyhow!("Профиль '{}' не найден", name));
+            };
+            println!("Профиль: {}", p.name);
+            println!("Тулчейны:");
+            if p.toolchains.is_empty() {
+                println!("  (пусто)");
+            } else {
+                for tc in &p.toolchains {
+                    println!("  · {} {}", tc.name, tc.version);
+                }
+            }
+            if !p.env.is_empty() {
+                println!("Env:");
+                for (k, v) in &p.env {
+                    println!("  {}={}", k, v);
+                }
+            }
+        }
+        ProfileCmd::Add { profile, tool } => {
+            cmd_profile_add(profile, tool)?;
+        }
+        ProfileCmd::Remove { profile, tool } => {
+            let Some(mut p) = Profile::load(&profile)? else {
+                return Err(anyhow!("Профиль '{}' не найден", profile));
+            };
+            if p.remove_toolchain(&tool) {
+                p.save()?;
+                println!("✅ {} удалён из профиля '{}'", tool, profile);
+            } else {
+                println!("Тулчейн '{}' не найден в профиле '{}'", tool, profile);
+            }
+        }
+        ProfileCmd::Env { name, shell } => {
+            let Some(p) = Profile::load(&name)? else {
+                return Err(anyhow!("Профиль '{}' не найден", name));
+            };
+            let sh = match shell {
+                Some(s) => Shell::parse(&s).ok_or_else(|| {
+                    anyhow!(
+                        "Неизвестный shell: '{}'. Доступно: bash, zsh, fish, powershell, cmd",
+                        s
+                    )
+                })?,
+                None => Shell::detect(),
+            };
+            print!("{}", render_env_script(&p, sh));
+        }
+        ProfileCmd::Use { name } => {
+            let Some(_) = Profile::load(&name)? else {
+                return Err(anyhow!("Профиль '{}' не найден", name));
+            };
+            let mut config = Config::load()?;
+            config.default_profile = name.clone();
+            config.save()?;
+            println!("Активный профиль: {}", name);
+            println!();
+            println!("Чтобы применить в текущей сессии, выполните:");
+            println!("    eval \"$(fastinit profile env {})\"", name);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_profile_add(profile_name: String, tool_spec: String) -> Result<()> {
+    let (tool, version) = match tool_spec.split_once('@') {
+        Some((t, v)) => (t.to_string(), v.to_string()),
+        None => (tool_spec.clone(), "latest".to_string()),
+    };
+
+    let version = if version == "latest" {
+        let registry = RecipeRegistry::load()?;
+        registry
+            .get(&tool)
+            .and_then(|r| r.latest_version())
+            .map(|s| s.to_string())
+            .ok_or_else(|| {
+                anyhow!(
+                    "Не знаю версию для '{}'. Укажите: {}@<version>",
+                    tool,
+                    tool
+                )
+            })?
+    } else {
+        version
+    };
+
+    let mut profile = match Profile::load(&profile_name)? {
+        Some(p) => p,
+        None => Profile::create_empty(&profile_name)?,
+    };
+
+    profile.add_toolchain(&tool, &version);
+    profile.save()?;
+    println!(
+        "✅ {}@{} добавлен в профиль '{}'",
+        tool, version, profile_name
+    );
+    Ok(())
+}

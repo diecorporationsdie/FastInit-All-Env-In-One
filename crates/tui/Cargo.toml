@@ -1,0 +1,12 @@
+[package]
+name = "fastinit-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fastinit-core = { path = "../core" }
+anyhow.workspace = true
+tokio.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true

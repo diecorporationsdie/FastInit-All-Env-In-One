@@ -1,0 +1,54 @@
+[meta]
+name = "go"
+display_name = "Go"
+description = "Go compiler toolchain"
+homepage = "https://go.dev"
+
+[probe]
+commands = ["go version"]
+version_regex = "go(\\d+\\.\\d+\\.\\d+)"
+min_version = "1.21.0"
+
+path_prepend = [
+    "{install_dir}/bin",
+]
+
+[env]
+GOPATH = "{install_dir}/_gopath"
+GOCACHE = "{install_dir}/_gocache"
+GOMODCACHE = "{install_dir}/_gomodcache"
+
+[[versions."1.22.0".asset]]
+platform = "linux-x86_64"
+url = "https://go.dev/dl/go1.22.0.linux-amd64.tar.gz"
+sha256 = "PLACEHOLDER"
+archive = "tar.gz"
+strip_root = "go"
+
+[[versions."1.22.0".asset]]
+platform = "linux-aarch64"
+url = "https://go.dev/dl/go1.22.0.linux-arm64.tar.gz"
+sha256 = "PLACEHOLDER"
+archive = "tar.gz"
+strip_root = "go"
+
+[[versions."1.22.0".asset]]
+platform = "darwin-x86_64"
+url = "https://go.dev/dl/go1.22.0.darwin-amd64.tar.gz"
+sha256 = "PLACEHOLDER"
+archive = "tar.gz"
+strip_root = "go"
+
+[[versions."1.22.0".asset]]
+platform = "darwin-aarch64"
+url = "https://go.dev/dl/go1.22.0.darwin-arm64.tar.gz"
+sha256 = "PLACEHOLDER"
+archive = "tar.gz"
+strip_root = "go"
+
+[[versions."1.22.0".asset]]
+platform = "windows-x86_64"
+url = "https://go.dev/dl/go1.22.0.windows-amd64.zip"
+sha256 = "PLACEHOLDER"
+archive = "zip"
+strip_root = "go"

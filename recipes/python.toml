@@ -1,0 +1,56 @@
+# recipes/python.toml
+[meta]
+name = "python"
+display_name = "Python"
+description = "Python интерпретатор"
+homepage = "https://python.org"
+
+[probe]
+commands = ["python3 --version", "python --version", "py --version"]
+version_regex = "Python (\\d+\\.\\d+\\.\\d+)"
+min_version = "3.10.0"
+
+path_prepend = [
+    "{install_dir}",
+    "{install_dir}/bin",
+    "{install_dir}/Scripts",
+]
+
+[env]
+PYTHONHOME = "{install_dir}"
+PIP_CACHE_DIR = "{install_dir}/_pipcache"
+
+[[versions."3.12.4".asset]]
+platform = "linux-x86_64"
+url = "https://github.com/astral-sh/python-build-standalone/releases/download/20241002/cpython-3.12.4+20241002-x86_64-unknown-linux-gnu-install_only.tar.gz"
+sha256 = "PLACEHOLDER"
+archive = "tar.gz"
+strip_root = "python"
+
+[[versions."3.12.4".asset]]
+platform = "linux-aarch64"
+url = "https://github.com/astral-sh/python-build-standalone/releases/download/20241002/cpython-3.12.4+20241002-aarch64-unknown-linux-gnu-install_only.tar.gz"
+sha256 = "PLACEHOLDER"
+archive = "tar.gz"
+strip_root = "python"
+
+[[versions."3.12.4".asset]]
+platform = "darwin-x86_64"
+url = "https://github.com/astral-sh/python-build-standalone/releases/download/20241002/cpython-3.12.4+20241002-x86_64-apple-darwin-install_only.tar.gz"
+sha256 = "PLACEHOLDER"
+archive = "tar.gz"
+strip_root = "python"
+
+[[versions."3.12.4".asset]]
+platform = "darwin-aarch64"
+url = "https://github.com/astral-sh/python-build-standalone/releases/download/20241002/cpython-3.12.4+20241002-aarch64-apple-darwin-install_only.tar.gz"
+sha256 = "PLACEHOLDER"
+archive = "tar.gz"
+strip_root = "python"
+
+[[versions."3.12.4".asset]]
+platform = "windows-x86_64"
+url = "https://github.com/astral-sh/python-build-standalone/releases/download/20241002/cpython-3.12.4+20241002-x86_64-pc-windows-msvc-shared-install_only.tar.gz"
+sha256 = "PLACEHOLDER"
+archive = "tar.gz"
+strip_root = "python"

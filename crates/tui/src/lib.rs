@@ -9,16 +9,20 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Gauge, List, ListItem, Paragraph, Row, Table, Tabs, Wrap},
+    widgets::{
+        Block, Borders, Cell, Clear, Gauge, List, ListItem, Paragraph, Row, Table, Tabs, Wrap,
+    },
     Frame, Terminal,
 };
 use std::collections::VecDeque;
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-use fastinit_core::cache::{Cache, ProgressFn};
+use fastinit_core::bundle::{create_bundle, BundleOptions};
+use fastinit_core::cache::{BlobInfo, Cache, ProgressFn};
 use fastinit_core::config::Config;
 use fastinit_core::db::Db;
 use fastinit_core::group::{Group, GroupRegistry};
@@ -43,6 +47,7 @@ enum Screen {
     Dashboard,
     Toolchains,
     Profiles,
+    Cache,
     Settings,
 }
 
@@ -57,6 +62,25 @@ enum OnboardingStep {
 enum PendingAction {
     Install,
     Cache,
+}
+
+#[derive(Clone)]
+enum Modal {
+    None,
+    ConfirmClearCache,
+    ConfirmDeleteBlob {
+        sha256: String,
+        url: String,
+        size: i64,
+        used_by: Vec<String>,
+    },
+    BundleResult {
+        ok: bool,
+        msg: String,
+        path: Option<PathBuf>,
+        size: u64,
+        copied: bool,
+    },
 }
 
 struct App {
@@ -75,12 +99,18 @@ struct App {
     group_registry: Arc<GroupRegistry>,
     group_names: Vec<String>,
     groups_selected: usize,
+    cache: Arc<Cache>,
+    cache_blobs: Vec<BlobInfo>,
+    cache_selected: usize,
     installer: Installer,
     db: Arc<Db>,
     should_quit: bool,
     install_rx: Option<mpsc::UnboundedReceiver<InstallMsg>>,
     installing: Option<InstallProgress>,
     install_queue: VecDeque<(String, PendingAction)>,
+    bundle_rx: Option<mpsc::UnboundedReceiver<BundleMsg>>,
+    bundle_creating: bool,
+    modal: Modal,
     toolchains_selected: usize,
     recipe_names: Vec<String>,
     settings_selected: usize,
@@ -104,6 +134,15 @@ enum InstallMsg {
         ok: bool,
         msg: String,
         was_install: bool,
+    },
+}
+
+enum BundleMsg {
+    Done {
+        ok: bool,
+        msg: String,
+        path: Option<PathBuf>,
+        size: u64,
     },
 }
 
@@ -153,12 +192,18 @@ impl App {
             group_registry,
             group_names,
             groups_selected: 0,
+            cache,
+            cache_blobs: Vec::new(),
+            cache_selected: 0,
             installer,
             db,
             should_quit: false,
             install_rx: None,
             installing: None,
             install_queue: VecDeque::new(),
+            bundle_rx: None,
+            bundle_creating: false,
+            modal: Modal::None,
             toolchains_selected: 0,
             recipe_names,
             settings_selected: 0,
@@ -176,6 +221,14 @@ impl App {
         self.refreshing = false;
         if self.dashboard_selected >= self.probes.len() {
             self.dashboard_selected = 0;
+        }
+        Ok(())
+    }
+
+    fn refresh_cache(&mut self) -> Result<()> {
+        self.cache_blobs = self.cache.list_blobs()?;
+        if self.cache_selected >= self.cache_blobs.len() {
+            self.cache_selected = 0;
         }
         Ok(())
     }
@@ -328,6 +381,61 @@ impl App {
         });
     }
 
+    fn spawn_bundle(&mut self) {
+        if self.bundle_creating {
+            self.push_log("⏳ Инсталлер уже создаётся...".into());
+            return;
+        }
+        self.bundle_creating = true;
+        self.push_log("📦 Создаём инсталлер...".into());
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.bundle_rx = Some(rx);
+
+        let db = self.db.clone();
+        tokio::spawn(async move {
+            let opts = BundleOptions::default();
+            let result = tokio::task::spawn_blocking(move || create_bundle(&db, opts)).await;
+            match result {
+                Ok(Ok(report)) => {
+                    let fname = report
+                        .output_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("bundle")
+                        .to_string();
+                    let _ = tx.send(BundleMsg::Done {
+                        ok: true,
+                        msg: format!(
+                            "{} · {:.2} MB · {} блобов · {} тулчейнов",
+                            fname,
+                            report.total_size as f64 / 1_048_576.0,
+                            report.blob_count,
+                            report.toolchain_count
+                        ),
+                        path: Some(report.output_path),
+                        size: report.total_size,
+                    });
+                }
+                Ok(Err(e)) => {
+                    let _ = tx.send(BundleMsg::Done {
+                        ok: false,
+                        msg: format!("{}", e),
+                        path: None,
+                        size: 0,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(BundleMsg::Done {
+                        ok: false,
+                        msg: format!("внутренняя ошибка: {}", e),
+                        path: None,
+                        size: 0,
+                    });
+                }
+            }
+        });
+    }
+
     fn spawn_group_smart(&mut self) {
         let Some(group) = self
             .group_names
@@ -442,8 +550,6 @@ impl App {
                     if ok {
                         self.push_log(format!("✅ {}: {}", name, msg));
                         if was_install {
-                            // Установка завершена → тулчейн теперь есть.
-                            // Помечаем как Ok сразу; точную версию получим по 'r'.
                             if let Some(pos) = self.probes.iter().position(|p| p.name == name) {
                                 self.probes[pos].status = Status::Ok;
                                 self.probes[pos].found_version =
@@ -458,6 +564,40 @@ impl App {
                     if let Some((next_name, next_action)) = self.install_queue.pop_front() {
                         self.start_action(next_name, next_action);
                     }
+                }
+            }
+        }
+    }
+
+    fn drain_bundle_msgs(&mut self) {
+        let mut msgs = Vec::new();
+        if let Some(rx) = self.bundle_rx.as_mut() {
+            while let Ok(msg) = rx.try_recv() {
+                msgs.push(msg);
+            }
+        }
+        for msg in msgs {
+            self.bundle_creating = false;
+            self.bundle_rx = None;
+            match msg {
+                BundleMsg::Done {
+                    ok,
+                    msg,
+                    path,
+                    size,
+                } => {
+                    if ok {
+                        self.push_log(format!("📦 {}", msg));
+                    } else {
+                        self.push_log(format!("❌ bundle: {}", msg));
+                    }
+                    self.modal = Modal::BundleResult {
+                        ok,
+                        msg,
+                        path,
+                        size,
+                        copied: false,
+                    };
                 }
             }
         }
@@ -483,10 +623,12 @@ pub async fn run() -> Result<()> {
 async fn run_loop<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>) -> Result<()> {
     let mut app = App::new()?;
     app.refresh_probes().await?;
+    app.refresh_cache()?;
 
     loop {
         terminal.draw(|f| draw(f, &app))?;
         app.drain_install_msgs();
+        app.drain_bundle_msgs();
 
         if event::poll(Duration::from_millis(50))? {
             match event::read()? {
@@ -510,25 +652,39 @@ async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
         return Ok(());
     }
 
+    if !matches!(app.modal, Modal::None) {
+        return handle_modal_key(app, key).await;
+    }
+
     if let Some(step) = app.onboarding {
         return handle_onboarding_key(app, key, step).await;
     }
 
     match key.code {
         KeyCode::Char('q') => app.should_quit = true,
-        KeyCode::Char('1') => app.screen = Screen::Groups,
+        KeyCode::Char('1') => {
+            app.screen = Screen::Groups;
+        }
         KeyCode::Char('2') => app.screen = Screen::Dashboard,
         KeyCode::Char('3') => app.screen = Screen::Toolchains,
         KeyCode::Char('4') => app.screen = Screen::Profiles,
-        KeyCode::Char('5') => app.screen = Screen::Settings,
+        KeyCode::Char('5') => {
+            app.screen = Screen::Cache;
+            let _ = app.refresh_cache();
+        }
+        KeyCode::Char('6') => app.screen = Screen::Settings,
         KeyCode::Tab => {
             app.screen = match app.screen {
                 Screen::Groups => Screen::Dashboard,
                 Screen::Dashboard => Screen::Toolchains,
                 Screen::Toolchains => Screen::Profiles,
-                Screen::Profiles => Screen::Settings,
+                Screen::Profiles => Screen::Cache,
+                Screen::Cache => Screen::Settings,
                 Screen::Settings => Screen::Groups,
             };
+            if app.screen == Screen::Cache {
+                let _ = app.refresh_cache();
+            }
         }
         KeyCode::BackTab => {
             app.screen = match app.screen {
@@ -536,25 +692,145 @@ async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                 Screen::Dashboard => Screen::Groups,
                 Screen::Toolchains => Screen::Dashboard,
                 Screen::Profiles => Screen::Toolchains,
-                Screen::Settings => Screen::Profiles,
+                Screen::Cache => Screen::Profiles,
+                Screen::Settings => Screen::Cache,
             };
+            if app.screen == Screen::Cache {
+                let _ = app.refresh_cache();
+            }
         }
         KeyCode::Down | KeyCode::Char('j') => move_selection(app, 1),
         KeyCode::Up | KeyCode::Char('k') => move_selection(app, -1),
         KeyCode::Char('r') => {
-            if !app.refreshing {
+            if app.screen == Screen::Cache {
+                let _ = app.refresh_cache();
+                app.push_log("Список кеша обновлён.".into());
+            } else if !app.refreshing {
                 app.push_log("Проверяем систему...".into());
                 app.refresh_probes().await?;
                 app.push_log("Проверка завершена.".into());
             }
         }
         KeyCode::Enter => handle_enter(app).await?,
+        KeyCode::Delete | KeyCode::Char('d') if app.screen == Screen::Cache => {
+            if let Some(blob) = app.cache_blobs.get(app.cache_selected).cloned() {
+                app.modal = Modal::ConfirmDeleteBlob {
+                    sha256: blob.sha256.clone(),
+                    url: blob.url.clone(),
+                    size: blob.size,
+                    used_by: blob.used_by.clone(),
+                };
+            }
+        }
+        KeyCode::Char('g') if app.screen == Screen::Cache => match app.cache.gc() {
+            Ok(r) => {
+                app.push_log(format!(
+                    "🧹 GC: удалено {}, освобождено {:.2} MB",
+                    r.removed,
+                    r.freed_bytes as f64 / 1_048_576.0
+                ));
+                let _ = app.refresh_cache();
+            }
+            Err(e) => app.push_log(format!("❌ GC: {}", e)),
+        },
+        KeyCode::Char('x') if app.screen == Screen::Cache => {
+            if !app.cache_blobs.is_empty() {
+                app.modal = Modal::ConfirmClearCache;
+            }
+        }
+        KeyCode::Char('b') if app.screen == Screen::Cache => {
+            app.spawn_bundle();
+        }
         KeyCode::Char('c') if app.screen == Screen::Groups => {
             app.spawn_group_cache();
         }
         _ => {}
     }
     Ok(())
+}
+
+async fn handle_modal_key(app: &mut App, key: KeyEvent) -> Result<()> {
+    let snapshot = app.modal.clone();
+    match snapshot {
+        Modal::None => Ok(()),
+        Modal::ConfirmClearCache => match key.code {
+            KeyCode::Enter => {
+                match app.cache.clear_all() {
+                    Ok(r) => app.push_log(format!(
+                        "🗑️ Кеш очищен: удалено {}, освобождено {:.2} MB",
+                        r.removed,
+                        r.freed_bytes as f64 / 1_048_576.0
+                    )),
+                    Err(e) => app.push_log(format!("❌ Очистка: {}", e)),
+                }
+                let _ = app.refresh_cache();
+                app.modal = Modal::None;
+                Ok(())
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.modal = Modal::None;
+                Ok(())
+            }
+            _ => Ok(()),
+        },
+        Modal::ConfirmDeleteBlob { sha256, .. } => match key.code {
+            KeyCode::Enter => {
+                match app.cache.delete_blob(&sha256) {
+                    Ok(_) => {
+                        let short = if sha256.len() >= 12 {
+                            &sha256[..12]
+                        } else {
+                            &sha256[..]
+                        };
+                        app.push_log(format!("🗑️ Удалён блоб {}…", short));
+                    }
+                    Err(e) => app.push_log(format!("❌ Удаление: {}", e)),
+                }
+                let _ = app.refresh_cache();
+                app.modal = Modal::None;
+                Ok(())
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.modal = Modal::None;
+                Ok(())
+            }
+            _ => Ok(()),
+        },
+        Modal::BundleResult {
+            ok,
+            msg,
+            path,
+            size,
+            copied: _,
+        } => match key.code {
+            KeyCode::Char('c') => {
+                let path_str = path.as_ref().map(|p| p.display().to_string());
+                if let Some(s) = path_str {
+                    match copy_to_clipboard(&s) {
+                        Ok(()) => {
+                            app.push_log(format!("📋 Скопировано: {}", s));
+                            app.modal = Modal::BundleResult {
+                                ok,
+                                msg,
+                                path,
+                                size,
+                                copied: true,
+                            };
+                        }
+                        Err(e) => {
+                            app.push_log(format!("❌ Не удалось скопировать: {}", e));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => {
+                app.modal = Modal::None;
+                Ok(())
+            }
+            _ => Ok(()),
+        },
+    }
 }
 
 fn move_selection(app: &mut App, delta: i32) {
@@ -591,6 +867,14 @@ fn move_selection(app: &mut App, delta: i32) {
             let new = (app.toolchains_selected as i32 + delta).max(0).min(len - 1);
             app.toolchains_selected = new as usize;
         }
+        Screen::Cache => {
+            if app.cache_blobs.is_empty() {
+                return;
+            }
+            let len = app.cache_blobs.len() as i32;
+            let new = (app.cache_selected as i32 + delta).max(0).min(len - 1);
+            app.cache_selected = new as usize;
+        }
         Screen::Settings => {
             let len = 4i32;
             let new = (app.settings_selected as i32 + delta).max(0).min(len - 1);
@@ -613,6 +897,16 @@ async fn handle_enter(app: &mut App) -> Result<()> {
         Screen::Toolchains => {
             if let Some(name) = app.recipe_names.get(app.toolchains_selected).cloned() {
                 smart_action(app, name);
+            }
+        }
+        Screen::Cache => {
+            if let Some(blob) = app.cache_blobs.get(app.cache_selected).cloned() {
+                app.modal = Modal::ConfirmDeleteBlob {
+                    sha256: blob.sha256.clone(),
+                    url: blob.url.clone(),
+                    size: blob.size,
+                    used_by: blob.used_by.clone(),
+                };
             }
         }
         _ => {}
@@ -718,10 +1012,15 @@ fn draw(f: &mut Frame, app: &App) {
         Screen::Dashboard => draw_dashboard(f, app, chunks[1]),
         Screen::Profiles => draw_profiles(f, app, chunks[1]),
         Screen::Toolchains => draw_toolchains(f, app, chunks[1]),
+        Screen::Cache => draw_cache(f, app, chunks[1]),
         Screen::Settings => draw_settings(f, app, chunks[1]),
     }
     draw_log(f, app, chunks[2]);
     draw_footer(f, app, chunks[3]);
+
+    if !matches!(app.modal, Modal::None) {
+        draw_modal(f, app);
+    }
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
@@ -730,14 +1029,16 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         Line::from("2 Dashboard"),
         Line::from("3 Toolchains"),
         Line::from("4 Profiles"),
-        Line::from("5 Settings"),
+        Line::from("5 Cache"),
+        Line::from("6 Settings"),
     ];
     let idx = match app.screen {
         Screen::Groups => 0,
         Screen::Dashboard => 1,
         Screen::Toolchains => 2,
         Screen::Profiles => 3,
-        Screen::Settings => 4,
+        Screen::Cache => 4,
+        Screen::Settings => 5,
     };
     let tabs = Tabs::new(titles)
         .select(idx)
@@ -749,9 +1050,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
                 .border_style(Style::default().fg(CYAN))
                 .title(Span::styled(
                     " FASTINIT ",
-                    Style::default()
-                        .fg(MAGENTA)
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(MAGENTA).add_modifier(Modifier::BOLD),
                 ))
                 .style(Style::default().bg(PANEL)),
         );
@@ -804,7 +1103,11 @@ fn draw_groups(f: &mut Frame, app: &App, area: Rect) {
             } else {
                 Style::default().fg(TEXT)
             };
-            let marker = if i == app.groups_selected { "▶ " } else { "  " };
+            let marker = if i == app.groups_selected {
+                "▶ "
+            } else {
+                "  "
+            };
             let display = group
                 .map(|g| g.display_name.as_str())
                 .unwrap_or(name.as_str());
@@ -1030,7 +1333,11 @@ fn draw_dashboard(f: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(TEXT)
             };
             Row::new(vec![
-                Cell::from(if i == app.dashboard_selected { "▶" } else { " " }),
+                Cell::from(if i == app.dashboard_selected {
+                    "▶"
+                } else {
+                    " "
+                }),
                 Cell::from(p.name.clone()),
                 Cell::from(p.found_version.clone().unwrap_or_else(|| "—".into())),
                 Cell::from(icon).style(Style::default().fg(color)),
@@ -1180,7 +1487,11 @@ fn draw_toolchains(f: &mut Frame, app: &App, area: Rect) {
             };
 
             Row::new(vec![
-                Cell::from(if i == app.toolchains_selected { "▶" } else { " " }),
+                Cell::from(if i == app.toolchains_selected {
+                    "▶"
+                } else {
+                    " "
+                }),
                 Cell::from(name.clone()),
                 Cell::from(ver),
                 Cell::from(sys_icon).style(Style::default().fg(sys_color)),
@@ -1203,6 +1514,137 @@ fn draw_toolchains(f: &mut Frame, app: &App, area: Rect) {
         .header(header)
         .block(Block::default().borders(Borders::NONE));
     f.render_widget(table, inner);
+}
+
+fn draw_cache(f: &mut Frame, app: &App, area: Rect) {
+    let block = cyber_block("Cache");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(3),
+            Constraint::Length(2),
+        ])
+        .split(inner);
+
+    let total_size: i64 = app.cache_blobs.iter().map(|b| b.size).sum();
+    let used_count = app
+        .cache_blobs
+        .iter()
+        .filter(|b| !b.used_by.is_empty())
+        .count();
+    let unused_count = app.cache_blobs.len().saturating_sub(used_count);
+
+    let status_line = Line::from(vec![
+        Span::styled("Итого: ", Style::default().fg(MUTED)),
+        Span::styled(
+            format!("{:.2} MB", total_size as f64 / 1_048_576.0),
+            Style::default().fg(CYAN),
+        ),
+        Span::raw("  ·  "),
+        Span::styled(
+            format!("{} блобов", app.cache_blobs.len()),
+            Style::default().fg(TEXT),
+        ),
+        Span::raw("  ·  "),
+        Span::styled(format!("{} исп.", used_count), Style::default().fg(LIME)),
+        Span::raw("  ·  "),
+        Span::styled(
+            format!("{} не исп.", unused_count),
+            Style::default().fg(AMBER),
+        ),
+        Span::raw("  ·  "),
+        Span::styled(
+            app.cache.root().display().to_string(),
+            Style::default().fg(MUTED),
+        ),
+    ]);
+    f.render_widget(Paragraph::new(status_line), chunks[0]);
+
+    if app.cache_blobs.is_empty() {
+        f.render_widget(
+            Paragraph::new("Кеш пуст. Установите что-нибудь — появится кеш.")
+                .style(Style::default().fg(MUTED)),
+            chunks[1],
+        );
+    } else {
+        let header = Row::new(vec!["", "SHA", "URL", "Размер", "Исп."])
+            .style(Style::default().fg(CYAN).add_modifier(Modifier::BOLD));
+
+        let rows: Vec<Row> = app
+            .cache_blobs
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let short_sha = if b.sha256.len() >= 12 {
+                    format!("{}…", &b.sha256[..12])
+                } else {
+                    b.sha256.clone()
+                };
+                let short_url = short_url_name(&b.url);
+                let (used_icon, used_color) = if b.used_by.is_empty() {
+                    ("—", MUTED)
+                } else {
+                    ("✓", LIME)
+                };
+                let style = if i == app.cache_selected {
+                    Style::default()
+                        .bg(BG_HIGHLIGHT)
+                        .fg(CYAN)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(TEXT)
+                };
+                Row::new(vec![
+                    Cell::from(if i == app.cache_selected { "▶" } else { " " }),
+                    Cell::from(short_sha).style(Style::default().fg(CYAN)),
+                    Cell::from(short_url),
+                    Cell::from(format!("{:.2} MB", b.size as f64 / 1_048_576.0)),
+                    Cell::from(used_icon).style(Style::default().fg(used_color)),
+                ])
+                .style(style)
+            })
+            .collect();
+
+        let widths = [
+            Constraint::Length(2),
+            Constraint::Length(16),
+            Constraint::Min(30),
+            Constraint::Length(12),
+            Constraint::Length(4),
+        ];
+        let table = Table::new(rows, widths).header(header);
+        f.render_widget(table, chunks[1]);
+    }
+
+    let hints = Line::from(vec![
+        Span::styled(" Enter/Del ", Style::default().fg(CYAN)),
+        Span::raw("удалить · "),
+        Span::styled("g ", Style::default().fg(CYAN)),
+        Span::raw("GC (только неиспользуемые) · "),
+        Span::styled("x ", Style::default().fg(CYAN)),
+        Span::raw("очистить всё · "),
+        Span::styled("b ", Style::default().fg(CYAN)),
+        Span::raw("создать инсталлер · "),
+        Span::styled("r ", Style::default().fg(CYAN)),
+        Span::raw("обновить"),
+    ]);
+    f.render_widget(
+        Paragraph::new(hints).style(Style::default().fg(MUTED)),
+        chunks[2],
+    );
+}
+
+fn short_url_name(url: &str) -> String {
+    let name = url.rsplit('/').next().unwrap_or(url);
+    if name.len() > 45 {
+        format!("{}…", &name[..42])
+    } else {
+        name.to_string()
+    }
 }
 
 fn draw_settings(f: &mut Frame, app: &App, area: Rect) {
@@ -1279,7 +1721,11 @@ fn draw_log(f: &mut Frame, app: &App, area: Rect) {
                 LIME
             } else if s.starts_with("❌") {
                 MAGENTA
-            } else if s.starts_with("→") || s.starts_with("💾") {
+            } else if s.starts_with("→")
+                || s.starts_with("💾")
+                || s.starts_with("📦")
+                || s.starts_with("🧹")
+            {
                 CYAN
             } else if s.starts_with("⏳") {
                 AMBER
@@ -1323,22 +1769,297 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
+    if app.bundle_creating {
+        let line = Line::from(Span::styled(
+            "📦 Создаём инсталлер... (может занять несколько секунд)",
+            Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+        ));
+        f.render_widget(Paragraph::new(line), area);
+        return;
+    }
+
     let line = Line::from(vec![
         Span::styled(" Tab ", Style::default().fg(CYAN)),
         Span::raw("раздел · "),
         Span::styled("↑↓ ", Style::default().fg(CYAN)),
         Span::raw("навигация · "),
         Span::styled("Enter ", Style::default().fg(CYAN)),
-        Span::raw("умное действие · "),
+        Span::raw("действие · "),
         Span::styled("r ", Style::default().fg(CYAN)),
-        Span::raw("проверить · "),
+        Span::raw("обновить · "),
         Span::styled("q ", Style::default().fg(CYAN)),
         Span::raw("выход"),
     ]);
-    f.render_widget(
-        Paragraph::new(line).style(Style::default().fg(MUTED)),
-        area,
-    );
+    f.render_widget(Paragraph::new(line).style(Style::default().fg(MUTED)), area);
+}
+
+fn draw_modal(f: &mut Frame, app: &App) {
+    let area = match &app.modal {
+        Modal::BundleResult { .. } => centered_rect(72, 78, f.area()),
+        _ => centered_rect(65, 45, f.area()),
+    };
+    f.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(MAGENTA))
+        .style(Style::default().bg(PANEL).fg(TEXT));
+
+    match &app.modal {
+        Modal::None => {}
+        Modal::ConfirmClearCache => {
+            let total_size: i64 = app.cache_blobs.iter().map(|b| b.size).sum();
+            let lines = vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  Удалить ВЕСЬ кеш?",
+                    Style::default().fg(MAGENTA).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(format!("  Блобов:      {}", app.cache_blobs.len())),
+                Line::from(format!(
+                    "  Освободится: {:.2} MB",
+                    total_size as f64 / 1_048_576.0
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  Тулчейны останутся на месте, но при",
+                    Style::default().fg(MUTED),
+                )),
+                Line::from(Span::styled(
+                    "  переустановке понадобится интернет.",
+                    Style::default().fg(MUTED),
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("  [ ", Style::default().fg(MUTED)),
+                    Span::styled(
+                        "Enter",
+                        Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" ] Очистить   ", Style::default().fg(MUTED)),
+                    Span::styled("[ ", Style::default().fg(MUTED)),
+                    Span::styled(
+                        "Esc",
+                        Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" ] Отмена", Style::default().fg(MUTED)),
+                ]),
+            ];
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                block.title(Span::styled(
+                    " Очистка кеша ",
+                    Style::default().fg(MAGENTA).add_modifier(Modifier::BOLD),
+                )),
+            );
+            f.render_widget(p, area);
+        }
+        Modal::ConfirmDeleteBlob {
+            sha256,
+            url,
+            size,
+            used_by,
+        } => {
+            let short_sha = if sha256.len() >= 16 {
+                format!("{}…", &sha256[..16])
+            } else {
+                sha256.clone()
+            };
+            let mut lines = vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  Удалить блоб?",
+                    Style::default().fg(MAGENTA).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(format!("  SHA:    {}", short_sha)),
+                Line::from(format!("  URL:    {}", short_url_name(url))),
+                Line::from(format!("  Размер: {:.2} MB", *size as f64 / 1_048_576.0)),
+            ];
+            if !used_by.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    format!("  ⚠ Используется: {}", used_by.join(", ")),
+                    Style::default().fg(AMBER),
+                )));
+                lines.push(Line::from(Span::styled(
+                    "  При переустановке понадобится интернет.",
+                    Style::default().fg(MUTED),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("  [ ", Style::default().fg(MUTED)),
+                Span::styled(
+                    "Enter",
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" ] Удалить   ", Style::default().fg(MUTED)),
+                Span::styled("[ ", Style::default().fg(MUTED)),
+                Span::styled(
+                    "Esc",
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" ] Отмена", Style::default().fg(MUTED)),
+            ]));
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                block.title(Span::styled(
+                    " Удаление блоба ",
+                    Style::default().fg(MAGENTA).add_modifier(Modifier::BOLD),
+                )),
+            );
+            f.render_widget(p, area);
+        }
+        Modal::BundleResult {
+            ok,
+            msg,
+            path,
+            size,
+            copied,
+        } => {
+            let mut lines = vec![
+                Line::from(""),
+                if *ok {
+                    Line::from(Span::styled(
+                        "  ✅ Инсталлер создан",
+                        Style::default().fg(LIME).add_modifier(Modifier::BOLD),
+                    ))
+                } else {
+                    Line::from(Span::styled(
+                        "  ❌ Ошибка",
+                        Style::default().fg(MAGENTA).add_modifier(Modifier::BOLD),
+                    ))
+                },
+                Line::from(""),
+                Line::from(format!("  {}", msg)),
+            ];
+
+            if let Some(p) = path {
+                let filename = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("bundle");
+
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "  ── Файл ─────────────────────────────────────",
+                    Style::default().fg(MUTED),
+                )));
+                lines.push(Line::from(vec![
+                    Span::styled("  Имя:    ", Style::default().fg(MUTED)),
+                    Span::styled(
+                        filename,
+                        Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                lines.push(Line::from(Span::styled(
+                    "  Путь:",
+                    Style::default().fg(MUTED),
+                )));
+                lines.push(Line::from(Span::styled(
+                    format!("  {}", p.display()),
+                    Style::default().fg(CYAN),
+                )));
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![
+                    Span::styled("  Размер: ", Style::default().fg(MUTED)),
+                    Span::styled(
+                        format!("{:.2} MB", *size as f64 / 1_048_576.0),
+                        Style::default().fg(TEXT),
+                    ),
+                ]));
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "  ── Перенос на другую машину ─────────────────",
+                    Style::default().fg(MUTED),
+                )));
+                if filename.ends_with(".zip") {
+                    lines.push(Line::from(Span::styled(
+                        "    Expand-Archive <файл> -DestinationPath fastinit-bundle",
+                        Style::default().fg(MUTED),
+                    )));
+                    lines.push(Line::from(Span::styled(
+                        "    cd fastinit-bundle ; .\\install.ps1",
+                        Style::default().fg(MUTED),
+                    )));
+                } else {
+                    lines.push(Line::from(Span::styled(
+                        format!("    tar xzf {}", filename),
+                        Style::default().fg(MUTED),
+                    )));
+                    lines.push(Line::from(Span::styled(
+                        "    sh install.sh",
+                        Style::default().fg(MUTED),
+                    )));
+                }
+            }
+
+            lines.push(Line::from(""));
+
+            if *copied {
+                lines.push(Line::from(Span::styled(
+                    "  ✓ Путь скопирован в буфер обмена",
+                    Style::default().fg(LIME).add_modifier(Modifier::BOLD),
+                )));
+                lines.push(Line::from(""));
+            }
+
+            let mut actions: Vec<Span> = vec![Span::styled("  [ ", Style::default().fg(MUTED))];
+            if path.is_some() && !*copied {
+                actions.push(Span::styled(
+                    "c",
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                ));
+                actions.push(Span::styled(
+                    " ] Скопировать путь   ",
+                    Style::default().fg(MUTED),
+                ));
+                actions.push(Span::styled("  [ ", Style::default().fg(MUTED)));
+            }
+            actions.push(Span::styled(
+                "Enter",
+                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+            ));
+            actions.push(Span::styled(" ] Закрыть", Style::default().fg(MUTED)));
+            lines.push(Line::from(actions));
+
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                block.title(Span::styled(
+                    " Инсталлер ",
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                )),
+            );
+            f.render_widget(p, area);
+        }
+    }
+}
+
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|e| format!("не удалось открыть буфер обмена: {}", e))?;
+    clipboard
+        .set_text(text.to_string())
+        .map_err(|e| format!("не удалось записать в буфер: {}", e))?;
+    Ok(())
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let popup_layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(popup_layout[1])[1]
 }
 
 fn draw_onboarding(f: &mut Frame, app: &App, step: OnboardingStep) {
@@ -1432,10 +2153,7 @@ fn draw_onboarding(f: &mut Frame, app: &App, step: OnboardingStep) {
                     "Enter",
                     Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    " ] — Установить выбранное",
-                    Style::default().fg(MUTED),
-                ),
+                Span::styled(" ] — Установить выбранное", Style::default().fg(MUTED)),
                 Span::raw("    "),
                 Span::styled("[ ", Style::default().fg(MUTED)),
                 Span::styled(

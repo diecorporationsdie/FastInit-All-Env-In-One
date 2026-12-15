@@ -1,8 +1,10 @@
 use anyhow::{anyhow, Result};
 use clap::{CommandFactory, Parser, Subcommand};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use fastinit_core::add::{add_from_url, delete_user_recipe, user_recipe_path, AddOptions};
+use fastinit_core::bundle::{create_bundle, BundleFormat, BundleOptions};
 use fastinit_core::cache::{Cache, ProgressFn};
 use fastinit_core::config::Config;
 use fastinit_core::db::Db;
@@ -32,37 +34,29 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Открыть интерактивный UI
     Fasty,
-    /// Проверить, что установлено в системе
     Check {
         #[arg(long)]
         json: bool,
     },
-    /// Установить тулчейн(ы)
     Install {
         names: Vec<String>,
         #[arg(long)]
         skip_verify: bool,
     },
-    /// Показать установленные тулчейны
     List {
         #[arg(long)]
         json: bool,
     },
-    /// Удалить тулчейн
     Uninstall { name: String, version: String },
-    /// Управление кешем
     Cache {
         #[command(subcommand)]
         sub: CacheCmd,
     },
-    /// Рецепты
     Recipes {
         #[command(subcommand)]
         sub: RecipesCmd,
     },
-    /// Добавить пользовательский тулчейн (name=url или --name X --url Y)
     Add {
         spec: Option<String>,
         #[arg(long)]
@@ -72,17 +66,18 @@ enum Commands {
         #[arg(long)]
         version: Option<String>,
     },
-    /// Управление профилями
     Profile {
         #[command(subcommand)]
         sub: ProfileCmd,
     },
-    /// Управление группами тулчейнов
     Group {
         #[command(subcommand)]
         sub: GroupCmd,
     },
-    /// Показать информацию о среде (для отладки)
+    Bundle {
+        #[command(subcommand)]
+        sub: BundleCmd,
+    },
     Info,
 }
 
@@ -117,28 +112,40 @@ enum ProfileCmd {
 
 #[derive(Subcommand)]
 enum GroupCmd {
-    /// Показать все группы
     List,
-    /// Показать содержимое группы
     Show { name: String },
-    /// Создать пользовательскую группу
     Create { name: String },
-    /// Добавить тулчейн в группу
     Add { group: String, tool: String },
-    /// Убрать тулчейн из группы
     Remove { group: String, tool: String },
-    /// Удалить пользовательскую группу
     Delete { name: String },
-    /// Установить всё отсутствующее в группе
     Install {
         name: String,
         #[arg(long)]
         skip_verify: bool,
     },
-    /// Закешировать всё, чего нет в кеше
     Cache { name: String },
-    /// Проверить группу (прогнать probe по всем тулчейнам)
     Check { name: String },
+}
+
+#[derive(Subcommand)]
+enum BundleCmd {
+    /// Создать переносной инсталлер (bundle)
+    Create {
+        /// Путь к выходному файлу (по умолчанию ~/.fastinit/bundles/)
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+        /// Не включать неиспользуемые блобы
+        #[arg(long)]
+        exclude_unused: bool,
+        /// Не включать установленные тулчейны
+        #[arg(long)]
+        exclude_toolchains: bool,
+        /// Не включать бинарник fastinit
+        #[arg(long)]
+        exclude_binary: bool,
+    },
+    /// Список существующих bundles
+    List,
 }
 
 #[tokio::main]
@@ -181,13 +188,14 @@ async fn main() -> Result<()> {
         Commands::Uninstall { name, version } => {
             cmd_uninstall(installer, &name, &version).await
         }
-        Commands::Cache { sub } => cmd_cache(sub, cache, db),
+        Commands::Cache { sub } => cmd_cache(sub, cache),
         Commands::Recipes { sub } => cmd_recipes(sub, registry),
         Commands::Add { spec, name, url, version } => {
             cmd_add(cache, spec, name, url, version).await
         }
         Commands::Profile { sub } => cmd_profile(sub),
         Commands::Group { sub } => cmd_group(sub, cache, db, registry, installer).await,
+        Commands::Bundle { sub } => cmd_bundle(sub, db).await,
         Commands::Info => cmd_info(),
     }
 }
@@ -205,7 +213,7 @@ async fn dispatch_ui(ui_flag: &str) -> Result<()> {
         Environment::Ci | Environment::Server => {
             Cli::command().print_help()?;
             println!();
-            println!("Доступные команды: check, install, list, uninstall, add, profile, group, cache, recipes, info");
+            println!("Доступные команды: check, install, list, uninstall, add, profile, group, bundle, cache, recipes, info");
             Ok(())
         }
     }
@@ -360,7 +368,12 @@ fn cmd_list(db: Arc<Db>, json: bool) -> Result<()> {
         println!("Пока ничего не установлено. Запустите `fastinit install`.");
     } else {
         for r in rows {
-            println!("{} {} — {}", r.name, r.version, r.install_path);
+            let p = paths::toolchains_dir()
+                .ok()
+                .map(|d| d.join(&r.name).join(&r.version))
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| r.install_path.clone());
+            println!("{} {} — {}", r.name, r.version, p);
         }
     }
     Ok(())
@@ -375,17 +388,23 @@ async fn cmd_uninstall(installer: Installer, name: &str, version: &str) -> Resul
     Ok(())
 }
 
-fn cmd_cache(sub: CacheCmd, cache: Arc<Cache>, db: Arc<Db>) -> Result<()> {
+fn cmd_cache(sub: CacheCmd, cache: Arc<Cache>) -> Result<()> {
     match sub {
         CacheCmd::Stats => {
-            let blobs = db.all_blobs()?;
-            let total: i64 = blobs.iter().map(|(_, s)| *s).sum();
+            let blobs = cache.list_blobs()?;
+            let total: i64 = blobs.iter().map(|b| b.size).sum();
+            let used = blobs.iter().filter(|b| !b.used_by.is_empty()).count();
             println!("Файлов в кеше: {}", blobs.len());
-            println!("Размер: {:.2} MB", total as f64 / 1_048_576.0);
-            println!("Директория: {}", cache.root().display());
+            println!("Используются:  {}", used);
+            println!(
+                "Не используются: {}",
+                blobs.len().saturating_sub(used)
+            );
+            println!("Размер:        {:.2} MB", total as f64 / 1_048_576.0);
+            println!("Директория:    {}", cache.root().display());
         }
         CacheCmd::Gc => {
-            let report = cache.gc(&db)?;
+            let report = cache.gc()?;
             println!(
                 "Удалено {} файлов, освобождено {:.2} MB",
                 report.removed,
@@ -936,6 +955,84 @@ async fn cmd_group(
                 use std::io::Write;
                 let _ = std::io::stdout().flush();
                 std::process::exit(1);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_bundle(sub: BundleCmd, db: Arc<Db>) -> Result<()> {
+    match sub {
+        BundleCmd::Create {
+            output,
+            exclude_unused,
+            exclude_toolchains,
+            exclude_binary,
+        } => {
+            println!("→ Создаём инсталлер...");
+            let opts = BundleOptions {
+                output_path: output,
+                include_unused_blobs: !exclude_unused,
+                include_toolchains: !exclude_toolchains,
+                include_binary: !exclude_binary,
+                format: None,
+            };
+            let report = create_bundle(&db, opts)?;
+            println!("✅ Готово");
+            println!("   Файл:       {}", report.output_path.display());
+            println!("   Формат:     {:?}", report.format);
+            println!(
+                "   Размер:     {:.2} MB",
+                report.total_size as f64 / 1_048_576.0
+            );
+            println!(
+                "   Блобов:     {} ({:.2} MB)",
+                report.blob_count,
+                report.blob_size as f64 / 1_048_576.0
+            );
+            println!(
+                "   Тулчейнов:  {} ({:.2} MB)",
+                report.toolchain_count,
+                report.toolchain_size as f64 / 1_048_576.0
+            );
+            println!("   SHA-256:    {}", report.sha256);
+            println!();
+            println!("Скопируйте на другую машину и распакуйте:");
+            if matches!(report.format, BundleFormat::Zip) {
+                println!("    Expand-Archive <файл> -DestinationPath fastinit-bundle");
+                println!("    cd fastinit-bundle");
+                println!("    .\\install.ps1");
+            } else {
+                let fname = report
+                    .output_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("fastinit-bundle.tar.gz");
+                println!("    tar xzf {}", fname);
+                println!("    sh install.sh");
+            }
+        }
+        BundleCmd::List => {
+            let dir = paths::fastinit_home()?.join("bundles");
+            if !dir.exists() {
+                println!("Инсталлеров ещё нет. Создайте: fastinit bundle create");
+                return Ok(());
+            }
+            let mut count = 0;
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                let meta = entry.metadata()?;
+                if meta.is_file() {
+                    println!(
+                        "{:45} {:.2} MB",
+                        entry.file_name().to_string_lossy(),
+                        meta.len() as f64 / 1_048_576.0
+                    );
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                println!("Инсталлеров ещё нет. Создайте: fastinit bundle create");
             }
         }
     }

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -79,6 +79,29 @@ impl Db {
             )
             .optional()?;
         Ok(row)
+    }
+
+    pub fn all_blobs_with_url(&self) -> Result<Vec<(String, String, i64)>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt =
+            conn.prepare("SELECT sha256, url, size FROM blobs ORDER BY size DESC")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn blob_usage(&self) -> Result<HashMap<String, Vec<String>>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT blob_sha256, name FROM toolchains")?;
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        for row in stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (sha, name) = row?;
+            map.entry(sha).or_default().push(name);
+        }
+        Ok(map)
     }
 
     pub fn insert_toolchain(

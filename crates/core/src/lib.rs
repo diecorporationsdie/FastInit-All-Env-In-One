@@ -1,4 +1,5 @@
 pub mod add;
+pub mod bundle;
 pub mod cache;
 pub mod config;
 pub mod db;

@@ -29,6 +29,19 @@ pub struct GcReport {
     pub freed_bytes: i64,
 }
 
+pub struct ClearReport {
+    pub removed: usize,
+    pub freed_bytes: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlobInfo {
+    pub sha256: String,
+    pub url: String,
+    pub size: i64,
+    pub used_by: Vec<String>,
+}
+
 impl Cache {
     pub fn new(db: Arc<Db>) -> Result<Self> {
         let root = paths::blobs_dir()?;
@@ -158,9 +171,9 @@ impl Cache {
         Ok(actual == sha256)
     }
 
-    pub fn gc(&self, db: &Db) -> Result<GcReport> {
-        let used = db.used_blobs()?;
-        let all = db.all_blobs()?;
+    pub fn gc(&self) -> Result<GcReport> {
+        let used = self.db.used_blobs()?;
+        let all = self.db.all_blobs()?;
         let mut removed = 0usize;
         let mut freed_bytes: i64 = 0;
         for (sha, size) in all {
@@ -172,9 +185,61 @@ impl Cache {
                 removed += 1;
                 freed_bytes += size;
             }
-            let _ = db.delete_blob(&sha);
+            let _ = self.db.delete_blob(&sha);
         }
-        Ok(GcReport { removed, freed_bytes })
+        Ok(GcReport {
+            removed,
+            freed_bytes,
+        })
+    }
+
+    pub fn list_blobs(&self) -> Result<Vec<BlobInfo>> {
+        let raw = self.db.all_blobs_with_url()?;
+        let usage = self.db.blob_usage()?;
+        Ok(raw
+            .into_iter()
+            .map(|(sha256, url, size)| {
+                let used_by = usage.get(&sha256).cloned().unwrap_or_default();
+                BlobInfo {
+                    sha256,
+                    url,
+                    size,
+                    used_by,
+                }
+            })
+            .collect())
+    }
+
+    pub fn delete_blob(&self, sha256: &str) -> Result<bool> {
+        let path = self.blob_path(sha256);
+        let existed = if path.exists() {
+            std::fs::remove_file(&path)
+                .with_context(|| format!("Удаление {}", path.display()))?;
+            true
+        } else {
+            false
+        };
+        let _ = self.db.delete_blob(sha256);
+        Ok(existed)
+    }
+
+    pub fn clear_all(&self) -> Result<ClearReport> {
+        let all = self.db.all_blobs()?;
+        let mut removed = 0usize;
+        let mut freed_bytes: i64 = 0;
+        for (sha, size) in all {
+            let path = self.blob_path(&sha);
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+            let _ = self.db.delete_blob(&sha);
+            removed += 1;
+            freed_bytes += size;
+        }
+        Ok(ClearReport {
+            removed,
+            freed_bytes,
+        })
     }
 }
 

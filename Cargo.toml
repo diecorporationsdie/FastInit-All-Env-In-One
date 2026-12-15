@@ -1,3 +1,4 @@
+
 [workspace]
 resolver = "2"
 members = ["crates/core", "crates/cli", "crates/tui"]
@@ -31,3 +32,4 @@ regex = "1"
 which = "7"
 ratatui = "0.29"
 crossterm = "0.28"
+arboard = "3"

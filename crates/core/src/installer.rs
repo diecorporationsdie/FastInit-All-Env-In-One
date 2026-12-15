@@ -143,8 +143,8 @@ impl Installer {
 
     pub async fn uninstall(&self, name: &str, version: &str) -> Result<bool> {
         let row = self.db.find_toolchain(name, version)?;
-        if let Some(row) = row {
-            let p = PathBuf::from(&row.install_path);
+        if row.is_some() {
+            let p = paths::toolchains_dir()?.join(name).join(version);
             if p.exists() {
                 std::fs::remove_dir_all(&p)
                     .with_context(|| format!("Удаление {}", p.display()))?;

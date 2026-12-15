@@ -1,0 +1,23 @@
+[meta]
+name = "git"
+display_name = "Git"
+description = "Система контроля версий"
+homepage = "https://git-scm.com"
+
+[probe]
+commands = ["git --version"]
+version_regex = "git version (\\d+\\.\\d+\\.\\d+)"
+min_version = "2.30.0"
+
+path_prepend = [
+    "{install_dir}/cmd",
+    "{install_dir}/bin",
+    "{install_dir}",
+]
+
+[[versions."2.44.0".asset]]
+platform = "windows-x86_64"
+url = "https://github.com/git-for-windows/git/releases/download/v2.44.0.windows.1/MinGit-2.44.0-64-bit.zip"
+sha256 = "PLACEHOLDER"
+archive = "zip"
+strip_root = ""

@@ -73,6 +73,12 @@ impl Recipe {
             .iter()
             .find(|a| a.platform == platform)
     }
+
+    pub fn has_platform(&self, platform: &str) -> bool {
+        self.versions
+            .values()
+            .any(|v| v.asset.iter().any(|a| a.platform == platform))
+    }
 }
 
 pub struct RecipeRegistry {
@@ -132,6 +138,13 @@ impl RecipeRegistry {
     pub fn names(&self) -> Vec<String> {
         self.recipes.keys().cloned().collect()
     }
+
+    pub fn iter_for_current_platform(&self) -> impl Iterator<Item = &Recipe> {
+        let platform = current_platform();
+        self.recipes
+            .values()
+            .filter(move |r| r.has_platform(platform))
+    }
 }
 
 fn builtin_recipes() -> Vec<(&'static str, &'static str)> {
@@ -142,6 +155,14 @@ fn builtin_recipes() -> Vec<(&'static str, &'static str)> {
         ("deno", include_str!("../../../recipes/deno.toml")),
         ("bun", include_str!("../../../recipes/bun.toml")),
         ("zig", include_str!("../../../recipes/zig.toml")),
+        ("cmake", include_str!("../../../recipes/cmake.toml")),
+        ("ninja", include_str!("../../../recipes/ninja.toml")),
+        ("uv", include_str!("../../../recipes/uv.toml")),
+        ("git", include_str!("../../../recipes/git.toml")),
+        (
+            "android-cmdline-tools",
+            include_str!("../../../recipes/android-cmdline-tools.toml"),
+        ),
     ]
 }
 

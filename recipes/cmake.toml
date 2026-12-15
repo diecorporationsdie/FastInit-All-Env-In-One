@@ -1,0 +1,50 @@
+[meta]
+name = "cmake"
+display_name = "CMake"
+description = "Кросс-платформенная система сборки"
+homepage = "https://cmake.org"
+
+[probe]
+commands = ["cmake --version"]
+version_regex = "cmake version (\\d+\\.\\d+\\.\\d+)"
+min_version = "3.20.0"
+
+path_prepend = [
+    "{install_dir}/bin",
+    "{install_dir}",
+]
+
+[[versions."3.29.0".asset]]
+platform = "linux-x86_64"
+url = "https://github.com/Kitware/CMake/releases/download/v3.29.0/cmake-3.29.0-linux-x86_64.tar.gz"
+sha256 = "PLACEHOLDER"
+archive = "tar.gz"
+strip_root = "cmake-3.29.0-linux-x86_64"
+
+[[versions."3.29.0".asset]]
+platform = "linux-aarch64"
+url = "https://github.com/Kitware/CMake/releases/download/v3.29.0/cmake-3.29.0-linux-aarch64.tar.gz"
+sha256 = "PLACEHOLDER"
+archive = "tar.gz"
+strip_root = "cmake-3.29.0-linux-aarch64"
+
+[[versions."3.29.0".asset]]
+platform = "darwin-x86_64"
+url = "https://github.com/Kitware/CMake/releases/download/v3.29.0/cmake-3.29.0-macos-universal.tar.gz"
+sha256 = "PLACEHOLDER"
+archive = "tar.gz"
+strip_root = "cmake-3.29.0-macos-universal/CMake.app/Contents"
+
+[[versions."3.29.0".asset]]
+platform = "darwin-aarch64"
+url = "https://github.com/Kitware/CMake/releases/download/v3.29.0/cmake-3.29.0-macos-universal.tar.gz"
+sha256 = "PLACEHOLDER"
+archive = "tar.gz"
+strip_root = "cmake-3.29.0-macos-universal/CMake.app/Contents"
+
+[[versions."3.29.0".asset]]
+platform = "windows-x86_64"
+url = "https://github.com/Kitware/CMake/releases/download/v3.29.0/cmake-3.29.0-windows-x86_64.zip"
+sha256 = "PLACEHOLDER"
+archive = "zip"
+strip_root = "cmake-3.29.0-windows-x86_64"

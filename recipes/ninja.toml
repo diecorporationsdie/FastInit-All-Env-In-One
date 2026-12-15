@@ -1,0 +1,49 @@
+[meta]
+name = "ninja"
+display_name = "Ninja"
+description = "Быстрая система сборки"
+homepage = "https://ninja-build.org"
+
+[probe]
+commands = ["ninja --version"]
+version_regex = "(\\d+\\.\\d+\\.\\d+)"
+min_version = "1.11.0"
+
+path_prepend = [
+    "{install_dir}",
+]
+
+[[versions."1.12.0".asset]]
+platform = "linux-x86_64"
+url = "https://github.com/ninja-build/ninja/releases/download/v1.12.0/ninja-linux.zip"
+sha256 = "PLACEHOLDER"
+archive = "zip"
+strip_root = ""
+
+[[versions."1.12.0".asset]]
+platform = "linux-aarch64"
+url = "https://github.com/ninja-build/ninja/releases/download/v1.12.0/ninja-linux-aarch64.zip"
+sha256 = "PLACEHOLDER"
+archive = "zip"
+strip_root = ""
+
+[[versions."1.12.0".asset]]
+platform = "darwin-x86_64"
+url = "https://github.com/ninja-build/ninja/releases/download/v1.12.0/ninja-mac.zip"
+sha256 = "PLACEHOLDER"
+archive = "zip"
+strip_root = ""
+
+[[versions."1.12.0".asset]]
+platform = "darwin-aarch64"
+url = "https://github.com/ninja-build/ninja/releases/download/v1.12.0/ninja-mac.zip"
+sha256 = "PLACEHOLDER"
+archive = "zip"
+strip_root = ""
+
+[[versions."1.12.0".asset]]
+platform = "windows-x86_64"
+url = "https://github.com/ninja-build/ninja/releases/download/v1.12.0/ninja-win.zip"
+sha256 = "PLACEHOLDER"
+archive = "zip"
+strip_root = ""

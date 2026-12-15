@@ -1,17 +1,17 @@
 use anyhow::{anyhow, Result};
 use clap::{CommandFactory, Parser, Subcommand};
-use std::io::IsTerminal;
 use std::sync::Arc;
 
 use fastinit_core::add::{add_from_url, delete_user_recipe, user_recipe_path, AddOptions};
 use fastinit_core::cache::{Cache, ProgressFn};
 use fastinit_core::config::Config;
 use fastinit_core::db::Db;
+use fastinit_core::env_detect::{detect, Environment};
 use fastinit_core::installer::Installer;
 use fastinit_core::paths;
 use fastinit_core::probe::{probe_recipe, Status};
 use fastinit_core::profile::Profile;
-use fastinit_core::recipe::RecipeRegistry;
+use fastinit_core::recipe::{current_platform, RecipeRegistry};
 use fastinit_core::shell::{render_env_script, Shell};
 
 #[derive(Parser)]
@@ -19,6 +19,14 @@ use fastinit_core::shell::{render_env_script, Shell};
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
+
+    /// Принудительно выбрать UI: auto | tui | plain | gui
+    #[arg(long, global = true, default_value = "auto")]
+    ui: String,
+
+    /// Пропустить онбординг
+    #[arg(long, global = true)]
+    no_onboarding: bool,
 }
 
 #[derive(Subcommand)]
@@ -68,6 +76,8 @@ enum Commands {
         #[command(subcommand)]
         sub: ProfileCmd,
     },
+    /// Показать информацию о среде (для отладки)
+    Info,
 }
 
 #[derive(Subcommand)]
@@ -112,13 +122,15 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    if cli.command.is_none() {
-        if std::io::stdout().is_terminal() {
-            return fastinit_tui::run().await;
-        } else {
-            Cli::command().print_help()?;
-            return Ok(());
+    if cli.no_onboarding {
+        if let Ok(mut cfg) = Config::load() {
+            cfg.onboarding_done = true;
+            let _ = cfg.save();
         }
+    }
+
+    if cli.command.is_none() {
+        return dispatch_ui(&cli.ui).await;
     }
 
     let db_path = paths::db_path()?;
@@ -128,7 +140,7 @@ async fn main() -> Result<()> {
     let installer = Installer::new(cache.clone(), db.clone(), registry.clone());
 
     match cli.command.unwrap() {
-        Commands::Fasty => fastinit_tui::run().await,
+        Commands::Fasty => dispatch_ui(&cli.ui).await,
         Commands::Check { json } => cmd_check(registry, json).await,
         Commands::Install { names, skip_verify } => {
             cmd_install(installer, registry, names, skip_verify).await
@@ -143,12 +155,63 @@ async fn main() -> Result<()> {
             cmd_add(cache, spec, name, url, version).await
         }
         Commands::Profile { sub } => cmd_profile(sub),
+        Commands::Info => cmd_info(),
     }
+}
+
+async fn dispatch_ui(ui_flag: &str) -> Result<()> {
+    let env = match ui_flag {
+        "tui" => Environment::TerminalTui,
+        "plain" => Environment::Ci,
+        "gui" => Environment::DesktopGui,
+        _ => detect(),
+    };
+
+    match env {
+        Environment::DesktopGui | Environment::TerminalTui => fastinit_tui::run().await,
+        Environment::Ci | Environment::Server => {
+            Cli::command().print_help()?;
+            println!();
+            println!("Доступные команды: check, install, list, uninstall, add, profile, cache, recipes, info");
+            Ok(())
+        }
+    }
+}
+
+fn cmd_info() -> Result<()> {
+    let env = detect();
+    let env_str = match env {
+        Environment::DesktopGui => "DesktopGui",
+        Environment::TerminalTui => "TerminalTui",
+        Environment::Ci => "Ci",
+        Environment::Server => "Server",
+    };
+    println!("Среда:         {}", env_str);
+    println!("Платформа:     {}", current_platform());
+    println!(
+        "OS/ARCH:       {}/{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    println!("FASTINIT_HOME: {}", paths::fastinit_home()?.display());
+    println!("Shell:         {}", Shell::detect().name());
+    if let Ok(cfg) = Config::load() {
+        println!("Профиль:       {}", cfg.default_profile);
+        println!(
+            "Onboarding:    {}",
+            if cfg.onboarding_done {
+                "пройден"
+            } else {
+                "не пройден"
+            }
+        );
+    }
+    Ok(())
 }
 
 async fn cmd_check(registry: Arc<RecipeRegistry>, json: bool) -> Result<()> {
     let mut results = Vec::new();
-    for recipe in registry.iter() {
+    for recipe in registry.iter_for_current_platform() {
         results.push(probe_recipe(recipe).await);
     }
     if json {
@@ -168,7 +231,7 @@ async fn cmd_check(registry: Arc<RecipeRegistry>, json: bool) -> Result<()> {
             };
             let ver = r.found_version.as_deref().unwrap_or("—");
             let rec = r.recommended_version.as_deref().unwrap_or("—");
-            println!("{} {:14} {}  (рекомендуем {})", icon, r.name, ver, rec);
+            println!("{} {:22} {}  (рекомендуем {})", icon, r.name, ver, rec);
         }
     }
     Ok(())
@@ -182,7 +245,7 @@ async fn cmd_install(
 ) -> Result<()> {
     let to_install: Vec<(String, Option<String>)> = if specs.is_empty() {
         let mut out = Vec::new();
-        for recipe in registry.iter() {
+        for recipe in registry.iter_for_current_platform() {
             let res = probe_recipe(recipe).await;
             if res.status == Status::Missing {
                 out.push((recipe.meta.name.clone(), None));
@@ -304,11 +367,18 @@ fn cmd_recipes(sub: RecipesCmd, registry: Arc<RecipeRegistry>) -> Result<()> {
     match sub {
         RecipesCmd::List => {
             for name in registry.names() {
-                let src = registry
-                    .get(&name)
-                    .and_then(|r| r.meta.source.clone())
+                let r = registry.get(&name).unwrap();
+                let src = r
+                    .meta
+                    .source
+                    .clone()
                     .unwrap_or_else(|| "builtin".to_string());
-                println!("{} [{}]", name, src);
+                let plat = if r.has_platform(current_platform()) {
+                    "✓"
+                } else {
+                    "—"
+                };
+                println!("{} [{}] {}", plat, src, name);
             }
         }
         RecipesCmd::Show { name } => {
@@ -338,7 +408,10 @@ fn cmd_recipes(sub: RecipesCmd, registry: Arc<RecipeRegistry>) -> Result<()> {
             if delete_user_recipe(&name)? {
                 println!("Рецепт '{}' удалён", name);
             } else {
-                println!("Пользовательский рецепт '{}' не найден (встроенные не удаляются)", name);
+                println!(
+                    "Пользовательский рецепт '{}' не найден (встроенные не удаляются)",
+                    name
+                );
             }
         }
     }
@@ -364,7 +437,12 @@ async fn cmd_add(
     };
 
     println!("→ Добавляем {} из {}", n, u);
-    if u.contains("github.com/") && !u.contains("/releases/") && !u.ends_with(".zip") && !u.ends_with(".tar.gz") && !u.ends_with(".tar.xz") {
+    if u.contains("github.com/")
+        && !u.contains("/releases/")
+        && !u.ends_with(".zip")
+        && !u.ends_with(".tar.gz")
+        && !u.ends_with(".tar.xz")
+    {
         println!("   GitHub-репозиторий: ищем latest release...");
     }
 
@@ -399,11 +477,11 @@ async fn cmd_add(
 
     eprintln!();
     println!("✅ Рецепт '{}' добавлен", outcome.recipe_name);
-    println!("   Версия:    {}", outcome.version);
-    println!("   URL:       {}", outcome.asset_url);
-    println!("   SHA-256:   {}", outcome.sha256);
+    println!("   Версия:     {}", outcome.version);
+    println!("   URL:        {}", outcome.asset_url);
+    println!("   SHA-256:    {}", outcome.sha256);
     println!(
-        "   Размер:    {:.2} MB",
+        "   Размер:     {:.2} MB",
         outcome.downloaded_size as f64 / 1_048_576.0
     );
     if let Some(sr) = &outcome.strip_root {
@@ -411,15 +489,12 @@ async fn cmd_add(
             println!("   strip_root: {}", sr);
         }
     }
-    println!("   Файл:      {}", outcome.recipe_path.display());
+    println!("   Файл:       {}", outcome.recipe_path.display());
     if outcome.from_cache {
         println!("   (взято из кеша — без скачивания)");
     }
     println!();
-    println!(
-        "Установить: fastinit install {}",
-        outcome.recipe_name
-    );
+    println!("Установить: fastinit install {}", outcome.recipe_name);
     Ok(())
 }
 

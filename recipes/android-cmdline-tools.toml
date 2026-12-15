@@ -1,0 +1,48 @@
+[meta]
+name = "android-cmdline-tools"
+display_name = "Android cmdline-tools"
+description = "Android SDK command-line tools (sdkmanager, avdmanager, adb)"
+homepage = "https://developer.android.com/studio"
+
+[probe]
+commands = ["sdkmanager --version"]
+version_regex = "(\\d+\\.\\d+\\.\\d+)"
+min_version = "9.0.0"
+
+path_prepend = [
+    "{install_dir}/bin",
+    "{install_dir}/cmdline-tools/latest/bin",
+    "{install_dir}/platform-tools",
+]
+
+[env]
+ANDROID_HOME = "{install_dir}"
+ANDROID_SDK_ROOT = "{install_dir}"
+
+[[versions."11076708".asset]]
+platform = "linux-x86_64"
+url = "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
+sha256 = "PLACEHOLDER"
+archive = "zip"
+strip_root = "cmdline-tools"
+
+[[versions."11076708".asset]]
+platform = "darwin-x86_64"
+url = "https://dl.google.com/android/repository/commandlinetools-mac-11076708_latest.zip"
+sha256 = "PLACEHOLDER"
+archive = "zip"
+strip_root = "cmdline-tools"
+
+[[versions."11076708".asset]]
+platform = "darwin-aarch64"
+url = "https://dl.google.com/android/repository/commandlinetools-mac-11076708_latest.zip"
+sha256 = "PLACEHOLDER"
+archive = "zip"
+strip_root = "cmdline-tools"
+
+[[versions."11076708".asset]]
+platform = "windows-x86_64"
+url = "https://dl.google.com/android/repository/commandlinetools-win-11076708_latest.zip"
+sha256 = "PLACEHOLDER"
+archive = "zip"
+strip_root = "cmdline-tools"

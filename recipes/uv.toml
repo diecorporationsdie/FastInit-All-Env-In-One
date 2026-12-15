@@ -1,0 +1,52 @@
+[meta]
+name = "uv"
+display_name = "uv"
+description = "Сверхбыстрый пакетный менеджер Python"
+homepage = "https://github.com/astral-sh/uv"
+
+[probe]
+commands = ["uv --version"]
+version_regex = "uv (\\d+\\.\\d+\\.\\d+)"
+min_version = "0.4.0"
+
+path_prepend = [
+    "{install_dir}",
+]
+
+[env]
+UV_CACHE_DIR = "{install_dir}/_uvcache"
+
+[[versions."0.4.25".asset]]
+platform = "linux-x86_64"
+url = "https://github.com/astral-sh/uv/releases/download/0.4.25/uv-x86_64-unknown-linux-gnu.tar.gz"
+sha256 = "PLACEHOLDER"
+archive = "tar.gz"
+strip_root = "uv-x86_64-unknown-linux-gnu"
+
+[[versions."0.4.25".asset]]
+platform = "linux-aarch64"
+url = "https://github.com/astral-sh/uv/releases/download/0.4.25/uv-aarch64-unknown-linux-gnu.tar.gz"
+sha256 = "PLACEHOLDER"
+archive = "tar.gz"
+strip_root = "uv-aarch64-unknown-linux-gnu"
+
+[[versions."0.4.25".asset]]
+platform = "darwin-x86_64"
+url = "https://github.com/astral-sh/uv/releases/download/0.4.25/uv-x86_64-apple-darwin.tar.gz"
+sha256 = "PLACEHOLDER"
+archive = "tar.gz"
+strip_root = "uv-x86_64-apple-darwin"
+
+[[versions."0.4.25".asset]]
+platform = "darwin-aarch64"
+url = "https://github.com/astral-sh/uv/releases/download/0.4.25/uv-aarch64-apple-darwin.tar.gz"
+sha256 = "PLACEHOLDER"
+archive = "tar.gz"
+strip_root = "uv-aarch64-apple-darwin"
+
+[[versions."0.4.25".asset]]
+platform = "windows-x86_64"
+url = "https://github.com/astral-sh/uv/releases/download/0.4.25/uv-x86_64-pc-windows-msvc.zip"
+sha256 = "PLACEHOLDER"
+archive = "zip"
+strip_root = "uv-x86_64-pc-windows-msvc"

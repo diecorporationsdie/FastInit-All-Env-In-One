@@ -20,6 +20,25 @@ pub struct GroupRegistry {
     groups: BTreeMap<String, Group>,
 }
 
+pub fn validate_group_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        anyhow::bail!("Имя группы не может быть пустым");
+    }
+    if name.len() > 64 {
+        anyhow::bail!("Имя группы слишком длинное (максимум 64 символа)");
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        anyhow::bail!(
+            "Имя группы '{}' может содержать только латиницу, цифры, '-' и '_'",
+            name
+        );
+    }
+    Ok(())
+}
+
 impl GroupRegistry {
     pub fn load() -> Result<Self> {
         let mut groups = BTreeMap::new();
@@ -77,17 +96,19 @@ impl GroupRegistry {
 }
 
 pub fn save_user_group(group: &Group) -> Result<()> {
+    validate_group_name(&group.name)?;
     let dir = paths::groups_dir()?;
     std::fs::create_dir_all(&dir)?;
     let mut g = group.clone();
     g.source = Some("user".to_string());
     let path = dir.join(format!("{}.toml", g.name));
     let content = toml::to_string_pretty(&g)?;
-    std::fs::write(&path, content)?;
+    paths::write_atomic(&path, &content)?;
     Ok(())
 }
 
 pub fn delete_user_group(name: &str) -> Result<bool> {
+    validate_group_name(name)?;
     let path = paths::groups_dir()?.join(format!("{}.toml", name));
     if path.exists() {
         std::fs::remove_file(&path)?;

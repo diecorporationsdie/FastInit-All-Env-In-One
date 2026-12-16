@@ -22,4 +22,4 @@ clap.workspace = true
 toml.workspace = true
 
 [build-dependencies]
-anyhow.workspace = true
+fastinit-build.workspace = true

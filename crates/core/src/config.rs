@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 use crate::paths;
 
@@ -100,11 +101,20 @@ impl Config {
 
     pub fn save(&self) -> Result<()> {
         let path = paths::config_path()?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let content = toml::to_string_pretty(self)?;
-        std::fs::write(&path, content)?;
+        paths::write_atomic(&path, &content)?;
         Ok(())
+    }
+
+    /// Resolve the configured blob directory (`~` is expanded).
+    ///
+    /// The stock value (`~/.fastinit/blobs`) follows `FASTINIT_HOME`, so a
+    /// relocated home keeps its cache inside the relocation.
+    pub fn cache_root(&self) -> Result<PathBuf> {
+        let raw = self.cache.root.trim();
+        if raw.is_empty() || raw == default_cache_root() {
+            return paths::blobs_dir();
+        }
+        paths::expand_tilde(raw)
     }
 }

@@ -522,10 +522,11 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "fastinit"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "clap",
+ "fastinit-build",
  "fastinit-core",
  "fastinit-tui",
  "serde",
@@ -537,11 +538,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastinit-build"
+version = "0.1.8"
+
+[[package]]
 name = "fastinit-core"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "directories",
+ "fastinit-build",
  "flate2",
  "futures-util",
  "hex",
@@ -563,13 +569,14 @@ dependencies = [
 
 [[package]]
 name = "fastinit-tui"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "arboard",
  "crossterm",
  "fastinit-core",
  "ratatui",
+ "serde_json",
  "tokio",
 ]
 

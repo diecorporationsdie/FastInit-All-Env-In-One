@@ -59,7 +59,10 @@ pub struct Asset {
 
 impl Recipe {
     pub fn latest_version(&self) -> Option<&str> {
-        self.versions.keys().next_back().map(|s| s.as_str())
+        self.versions
+            .keys()
+            .max_by(|a, b| version_cmp(a, b))
+            .map(|s| s.as_str())
     }
 
     pub fn version(&self, ver: &str) -> Option<&VersionEntry> {
@@ -94,8 +97,8 @@ impl RecipeRegistry {
         for (name, content) in builtin_recipes() {
             let r: Recipe = toml::from_str(content)
                 .with_context(|| format!("Парсинг встроенного рецепта {}", name))?;
+            raw.insert(r.meta.name.clone(), content.to_string());
             recipes.insert(r.meta.name.clone(), r);
-            raw.insert(name.to_string(), content.to_string());
         }
 
         let user_dir = paths::recipes_dir()?;
@@ -110,14 +113,8 @@ impl RecipeRegistry {
                     .with_context(|| format!("Чтение {}", path.display()))?;
                 let r: Recipe = toml::from_str(&content)
                     .with_context(|| format!("Парсинг {}", path.display()))?;
+                raw.insert(r.meta.name.clone(), content);
                 recipes.insert(r.meta.name.clone(), r);
-                raw.insert(
-                    path.file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("unknown")
-                        .to_string(),
-                    content,
-                );
             }
         }
         Ok(Self { recipes, raw })
@@ -175,5 +172,75 @@ pub fn current_platform() -> &'static str {
         ("windows", "x86_64") => "windows-x86_64",
         ("windows", "aarch64") => "windows-aarch64",
         _ => "unknown",
+    }
+}
+
+/// Normalize a recipe version string (`v1.2.3` -> `1.2.3`) for display and
+/// profile references.
+pub fn normalize_version(version: &str) -> &str {
+    version.trim_start_matches(['v', 'V'])
+}
+
+/// Compare two dotted version strings numerically (`1.10` > `1.9`).
+pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let parse = |s: &str| -> Vec<u64> {
+        s.trim_start_matches(['v', 'V'])
+            .split(['.', '-', '+'])
+            .map(|part| part.parse::<u64>().unwrap_or(0))
+            .collect()
+    };
+    let a_parts = parse(a);
+    let b_parts = parse(b);
+    for (x, y) in a_parts.iter().zip(b_parts.iter()) {
+        match x.cmp(y) {
+            std::cmp::Ordering::Equal => continue,
+            other => return other,
+        }
+    }
+    a_parts.len().cmp(&b_parts.len()).then_with(|| a.cmp(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn version_cmp_orders_numerically() {
+        assert_eq!(version_cmp("1.9.0", "1.10.0"), Ordering::Less);
+        assert_eq!(version_cmp("v1.10.0", "1.9.0"), Ordering::Greater);
+        assert_eq!(version_cmp("1.2", "1.2.0"), Ordering::Less);
+        assert_eq!(version_cmp("1.2.3", "1.2.3"), Ordering::Equal);
+    }
+
+    #[test]
+    fn latest_version_is_numeric_max_not_lexicographic() {
+        let recipe = Recipe {
+            meta: Meta {
+                name: "x".into(),
+                display_name: "X".into(),
+                description: String::new(),
+                homepage: String::new(),
+                source: None,
+            },
+            probe: None,
+            versions: [
+                ("1.9.0".to_string(), VersionEntry { asset: vec![] }),
+                ("1.10.0".to_string(), VersionEntry { asset: vec![] }),
+            ]
+            .into_iter()
+            .collect(),
+            env: BTreeMap::new(),
+            path_prepend: vec![],
+        };
+        assert_eq!(recipe.latest_version(), Some("1.10.0"));
+    }
+
+    #[test]
+    fn builtin_recipes_parse() {
+        let registry = RecipeRegistry::load().expect("load recipes");
+        assert!(registry.get("python").is_some());
+        assert!(registry.get("node").is_some());
+        assert!(registry.get("python").unwrap().latest_version().is_some());
     }
 }

@@ -24,3 +24,6 @@ zstd.workspace = true
 zip.workspace = true
 regex.workspace = true
 which.workspace = true
+
+[build-dependencies]
+fastinit-build.workspace = true

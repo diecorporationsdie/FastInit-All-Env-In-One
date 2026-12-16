@@ -18,7 +18,11 @@ use fastinit_core::recipe::{current_platform, RecipeRegistry};
 use fastinit_core::shell::{render_env_script, Shell};
 
 #[derive(Parser)]
-#[command(name = "fastinit", version, about = "fastinit — окружение за один запуск")]
+#[command(
+    name = "fastinit",
+    version = fastinit_core::VERSION,
+    about = "fastinit — окружение за один запуск"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -98,10 +102,14 @@ enum RecipesCmd {
 #[derive(Subcommand)]
 enum ProfileCmd {
     Create { name: String },
+    Delete { name: String },
+    Rename { old: String, new: String },
     List,
     Show { name: String },
     Add { profile: String, tool: String },
     Remove { profile: String, tool: String },
+    SetEnv { profile: String, key: String, value: String },
+    UnsetEnv { profile: String, key: String },
     Env {
         name: String,
         #[arg(long)]
@@ -150,6 +158,11 @@ enum BundleCmd {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Двойной клик по exe запускает процесс в новом консольном окне, и при
+    // любой ошибке оно закрывается мгновенно — пользователь видит только
+    // мелькнувшую «прогрузку». Запоминаем, что консоль наша собственная.
+    let launched_by_double_click = is_double_click_launch();
+
     let env_filter = std::env::var("FASTINIT_LOG")
         .ok()
         .and_then(|s| tracing_subscriber::EnvFilter::try_new(&s).ok())
@@ -168,6 +181,20 @@ async fn main() -> Result<()> {
         }
     }
 
+    let result = run(cli).await;
+
+    if let Err(err) = &result {
+        if launched_by_double_click {
+            // Окно закрылось бы вместе с текстом ошибки, поэтому держим его
+            // открытым и дублируем ошибку в файл журнала.
+            let _ = report_startup_failure(err);
+        }
+    }
+
+    result
+}
+
+async fn run(cli: Cli) -> Result<()> {
     if cli.command.is_none() {
         return dispatch_ui(&cli.ui).await;
     }
@@ -193,11 +220,113 @@ async fn main() -> Result<()> {
         Commands::Add { spec, name, url, version } => {
             cmd_add(cache, spec, name, url, version).await
         }
-        Commands::Profile { sub } => cmd_profile(sub),
-        Commands::Group { sub } => cmd_group(sub, cache, db, registry, installer).await,
+        Commands::Profile { sub } => cmd_profile(sub, registry),
+        Commands::Group { sub } => cmd_group(sub, cache, registry, installer).await,
         Commands::Bundle { sub } => cmd_bundle(sub, db).await,
         Commands::Info => cmd_info(),
     }
+}
+
+/// Запущен ли процесс двойным кликом по exe, а не из существующего терминала.
+///
+/// При двойном клике Explorer создаёт процессу собственную консоль, в которой
+/// он один. Если запуск идёт из терминала, консоль унаследована, и в списке
+/// процессов консоли есть ещё хотя бы один.
+#[cfg(windows)]
+fn is_double_click_launch() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+    }
+
+    let mut list = [0u32; 8];
+    let count = unsafe { GetConsoleProcessList(list.as_mut_ptr(), list.len() as u32) };
+    // 0 — нет консоли вовсе (запуск с detached-потоком), не наш случай.
+    count == 1
+}
+
+#[cfg(not(windows))]
+fn is_double_click_launch() -> bool {
+    false
+}
+
+/// Печатает ошибку запуска и ждёт нажатия клавиши, чтобы окно не закрылось.
+fn report_startup_failure(err: &anyhow::Error) -> Result<()> {
+    let text = format!("{err:#}");
+    eprintln!();
+    eprintln!("fastinit не смог запуститься:");
+    eprintln!();
+    for line in text.lines() {
+        eprintln!("  {line}");
+    }
+    eprintln!();
+
+    // Журнал рядом с базой: если каталог недоступен на запись, пробуем
+    // пользовательский профиль, а потом временный каталог.
+    let entry = format!("{}\n{text}\n\n", chrono_like_timestamp());
+    for path in log_candidates() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            if file.write_all(entry.as_bytes()).is_ok() {
+                eprintln!("Подробности записаны в {}", path.display());
+                break;
+            }
+        }
+    }
+
+    eprintln!("Нажмите Enter, чтобы закрыть окно...");
+    let mut buf = String::new();
+    let _ = std::io::stdin().read_line(&mut buf);
+    Ok(())
+}
+
+/// Куда попытаться записать журнал ошибок запуска.
+fn log_candidates() -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(home) = fastinit_core::paths::fastinit_home() {
+        paths.push(home.join("fastinit.log"));
+    }
+    if let Ok(home) = fastinit_core::paths::home_dir() {
+        paths.push(home.join(".fastinit.log"));
+    }
+    paths.push(std::env::temp_dir().join("fastinit.log"));
+    paths
+}
+
+/// Отметка времени без внешних зависимостей: `YYYY-MM-DD HH:MM:SS UTC`.
+fn chrono_like_timestamp() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs();
+    let days = secs / 86_400;
+    let time_of_day = secs % 86_400;
+
+    // Гражданская дата из числа дней от эпохи (алгоритм Хиннанта).
+    let z = days as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!(
+        "{year:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        time_of_day / 3600,
+        (time_of_day % 3600) / 60,
+        time_of_day % 60
+    )
 }
 
 async fn dispatch_ui(ui_flag: &str) -> Result<()> {
@@ -228,6 +357,7 @@ fn cmd_info() -> Result<()> {
         Environment::Server => "Server",
     };
     println!("Среда:         {}", env_str);
+    println!("Версия:        {}", fastinit_core::VERSION);
     println!("Платформа:     {}", current_platform());
     println!(
         "OS/ARCH:       {}/{}",
@@ -255,13 +385,9 @@ async fn cmd_check(registry: Arc<RecipeRegistry>, json: bool) -> Result<()> {
     for recipe in registry.iter_for_current_platform() {
         results.push(probe_recipe(recipe).await);
     }
+    let missing = results.iter().any(|r| r.status == Status::Missing);
     if json {
         println!("{}", serde_json::to_string_pretty(&results)?);
-        if results.iter().any(|r| r.status == Status::Missing) {
-            use std::io::Write;
-            let _ = std::io::stdout().flush();
-            std::process::exit(1);
-        }
     } else {
         for r in &results {
             let icon = match r.status {
@@ -274,6 +400,11 @@ async fn cmd_check(registry: Arc<RecipeRegistry>, json: bool) -> Result<()> {
             let rec = r.recommended_version.as_deref().unwrap_or("—");
             println!("{} {:22} {}  (рекомендуем {})", icon, r.name, ver, rec);
         }
+    }
+    if missing {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        std::process::exit(1);
     }
     Ok(())
 }
@@ -550,25 +681,38 @@ async fn cmd_add(
     Ok(())
 }
 
-fn cmd_profile(sub: ProfileCmd) -> Result<()> {
+fn cmd_profile(sub: ProfileCmd, registry: Arc<RecipeRegistry>) -> Result<()> {
     match sub {
         ProfileCmd::Create { name } => {
-            if Profile::load(&name)?.is_some() {
-                return Err(anyhow!("Профиль '{}' уже существует", name));
-            }
-            Profile::create_empty(&name)?;
+            Profile::create(&name)?;
             println!("✅ Профиль '{}' создан", name);
             println!();
             println!("Добавить тулчейн:");
             println!("    fastinit profile add {} python", name);
+        }
+        ProfileCmd::Delete { name } => {
+            if Profile::delete_and_fix_config(&name)? {
+                println!("✅ Профиль '{}' удалён", name);
+            } else {
+                println!("Профиль '{}' не найден", name);
+            }
+        }
+        ProfileCmd::Rename { old, new } => {
+            Profile::rename_and_fix_config(&old, &new)?;
+            println!("✅ Профиль '{}' переименован в '{}'", old, new);
         }
         ProfileCmd::List => {
             let list = Profile::list()?;
             if list.is_empty() {
                 println!("Профилей нет. Создайте: fastinit profile create default");
             } else {
+                let active = Config::load().map(|c| c.default_profile).unwrap_or_default();
                 for name in list {
-                    println!("{}", name);
+                    if name == active {
+                        println!("* {}", name);
+                    } else {
+                        println!("  {}", name);
+                    }
                 }
             }
         }
@@ -577,6 +721,9 @@ fn cmd_profile(sub: ProfileCmd) -> Result<()> {
                 return Err(anyhow!("Профиль '{}' не найден", name));
             };
             println!("Профиль: {}", p.name);
+            if Config::load().map(|c| c.default_profile).unwrap_or_default() == p.name {
+                println!("Активный: да");
+            }
             println!("Тулчейны:");
             if p.toolchains.is_empty() {
                 println!("  (пусто)");
@@ -593,7 +740,7 @@ fn cmd_profile(sub: ProfileCmd) -> Result<()> {
             }
         }
         ProfileCmd::Add { profile, tool } => {
-            cmd_profile_add(profile, tool)?;
+            cmd_profile_add(&profile, tool, &registry)?;
         }
         ProfileCmd::Remove { profile, tool } => {
             let Some(mut p) = Profile::load(&profile)? else {
@@ -604,6 +751,25 @@ fn cmd_profile(sub: ProfileCmd) -> Result<()> {
                 println!("✅ {} удалён из профиля '{}'", tool, profile);
             } else {
                 println!("Тулчейн '{}' не найден в профиле '{}'", tool, profile);
+            }
+        }
+        ProfileCmd::SetEnv { profile, key, value } => {
+            let Some(mut p) = Profile::load(&profile)? else {
+                return Err(anyhow!("Профиль '{}' не найден", profile));
+            };
+            p.set_env(&key, &value)?;
+            p.save()?;
+            println!("✅ {}={} добавлено в профиль '{}'", key, value, profile);
+        }
+        ProfileCmd::UnsetEnv { profile, key } => {
+            let Some(mut p) = Profile::load(&profile)? else {
+                return Err(anyhow!("Профиль '{}' не найден", profile));
+            };
+            if p.unset_env(&key) {
+                p.save()?;
+                println!("✅ {} удалено из профиля '{}'", key, profile);
+            } else {
+                println!("Переменная '{}' не найдена в профиле '{}'", key, profile);
             }
         }
         ProfileCmd::Env { name, shell } => {
@@ -619,50 +785,61 @@ fn cmd_profile(sub: ProfileCmd) -> Result<()> {
                 })?,
                 None => Shell::detect(),
             };
-            print!("{}", render_env_script(&p, sh));
+            println!("{}", render_env_script(&p, sh, Some(&registry)));
         }
         ProfileCmd::Use { name } => {
-            let Some(_) = Profile::load(&name)? else {
-                return Err(anyhow!("Профиль '{}' не найден", name));
-            };
-            let mut config = Config::load()?;
-            config.default_profile = name.clone();
-            config.save()?;
+            Profile::set_default(&name)?;
             println!("Активный профиль: {}", name);
             println!();
             println!("Чтобы применить в текущей сессии, выполните:");
-            println!("    eval \"$(fastinit profile env {})\"", name);
+            println!(
+                "    {}",
+                fastinit_core::shell::activation_hint(&name, Shell::detect())
+            );
         }
     }
     Ok(())
 }
 
-fn cmd_profile_add(profile_name: String, tool_spec: String) -> Result<()> {
-    let (tool, version) = match tool_spec.split_once('@') {
-        Some((t, v)) => (t.to_string(), v.to_string()),
-        None => (tool_spec.clone(), "latest".to_string()),
+fn cmd_profile_add(
+    profile_name: &str,
+    tool_spec: String,
+    registry: &RecipeRegistry,
+) -> Result<()> {
+    Profile::validate_name(profile_name)?;
+    let (tool, requested) = match tool_spec.split_once('@') {
+        Some((t, v)) => (t.to_string(), Some(v.to_string())),
+        None => (tool_spec.clone(), None),
     };
 
-    let version = if version == "latest" {
-        let registry = RecipeRegistry::load()?;
-        registry
-            .get(&tool)
-            .and_then(|r| r.latest_version())
+    let recipe = registry.get(&tool).ok_or_else(|| {
+        anyhow!(
+            "Рецепт '{}' не найден. Добавьте его через `fastinit add`.",
+            tool
+        )
+    })?;
+    let version = match requested.as_deref() {
+        None | Some("latest") => recipe
+            .latest_version()
             .map(|s| s.to_string())
-            .ok_or_else(|| {
-                anyhow!(
-                    "Не знаю версию для '{}'. Укажите: {}@<version>",
+            .ok_or_else(|| anyhow!("В рецепте '{}' не указано ни одной версии", tool))?,
+        Some(v) => {
+            if recipe.version(v).is_none() {
+                let available: Vec<&str> = recipe.versions.keys().map(|s| s.as_str()).collect();
+                return Err(anyhow!(
+                    "Версия '{}' для '{}' не найдена. Доступно: {}",
+                    v,
                     tool,
-                    tool
-                )
-            })?
-    } else {
-        version
+                    available.join(", ")
+                ));
+            }
+            v.to_string()
+        }
     };
 
-    let mut profile = match Profile::load(&profile_name)? {
+    let mut profile = match Profile::load(profile_name)? {
         Some(p) => p,
-        None => Profile::create_empty(&profile_name)?,
+        None => Profile::create_empty(profile_name)?,
     };
 
     profile.add_toolchain(&tool, &version);
@@ -677,7 +854,6 @@ fn cmd_profile_add(profile_name: String, tool_spec: String) -> Result<()> {
 async fn cmd_group(
     sub: GroupCmd,
     cache: Arc<Cache>,
-    db: Arc<Db>,
     registry: Arc<RecipeRegistry>,
     installer: Installer,
 ) -> Result<()> {
@@ -854,7 +1030,7 @@ async fn cmd_group(
                     println!("⚠️  {} — нет ассета для платформы", tool);
                     continue;
                 };
-                if db.find_blob_by_url(&asset.url)?.is_some() {
+                if cache.find_cached_by_url(&asset.url)?.is_some() {
                     println!("💾 {} уже в кеше", tool);
                 } else {
                     need.push(tool.clone());
@@ -904,7 +1080,6 @@ async fn cmd_group(
                     }
                 }
             }
-            let _ = cache;
             if failed > 0 {
                 use std::io::Write;
                 let _ = std::io::stdout().flush();

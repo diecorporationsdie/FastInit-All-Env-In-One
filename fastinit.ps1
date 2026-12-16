@@ -23,7 +23,7 @@ function Get-Target {
 function Download-Bin {
     $target = Get-Target
     if ($target -eq "unsupported") {
-        Write-Host "❌ Не поддерживаемая платформа: $arch" -ForegroundColor Red
+        Write-Host "❌ Не поддерживаемая платформа: $env:PROCESSOR_ARCHITECTURE" -ForegroundColor Red
         exit 1
     }
 

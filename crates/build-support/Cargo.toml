@@ -1,0 +1,9 @@
+[package]
+name = "fastinit-build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Крейт намеренно без зависимостей: он компилируется в build-скрипты и должен
+# оставаться максимально дешёвым (и не тянуть сетевые крейты в сборку).

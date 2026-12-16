@@ -34,12 +34,7 @@ pub async fn add_from_url(
     progress: Option<ProgressFn>,
 ) -> Result<AddOutcome> {
     let name = opts.name.trim().to_lowercase();
-    if name.is_empty() {
-        bail!("Имя не может быть пустым");
-    }
-    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        bail!("Имя может содержать только [a-z0-9_-]");
-    }
+    validate_recipe_name(&name)?;
 
     let platform = current_platform();
     let (version, asset_url, was_github) = if is_github_repo(&opts.url) {
@@ -67,6 +62,13 @@ pub async fn add_from_url(
     let blob = fetch_blob_for_add(cache, &asset_url, progress).await?;
 
     let archive_kind = guess_archive_kind(&asset_url);
+    if !is_archive_kind(archive_kind) {
+        bail!(
+            "Не удалось определить формат архива по URL: {}\n\
+             Поддерживаются: .zip, .tar, .tar.gz, .tgz, .tar.xz, .txz, .tar.zst",
+            asset_url
+        );
+    }
     let strip_root = detect_strip_root(&blob.path, archive_kind);
 
     let mut versions = BTreeMap::new();
@@ -142,7 +144,24 @@ pub fn delete_user_recipe(name: &str) -> Result<bool> {
 }
 
 pub fn user_recipe_path(name: &str) -> Result<PathBuf> {
+    validate_recipe_name(name)?;
     Ok(paths::recipes_dir()?.join(format!("{}.toml", name)))
+}
+
+pub fn validate_recipe_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("Имя не может быть пустым");
+    }
+    if name.len() > 64 {
+        bail!("Имя слишком длинное (максимум 64 символа)");
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        bail!("Имя может содержать только [a-z0-9_-]");
+    }
+    Ok(())
 }
 
 fn is_github_repo(url: &str) -> bool {
@@ -181,7 +200,7 @@ async fn fetch_github_release(repo_url: &str, version: Option<&str>) -> Result<G
         None => format!("https://api.github.com/repos/{}/releases/latest", slug),
     };
     let client = reqwest::Client::builder()
-        .user_agent(format!("fastinit/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("fastinit/{}", crate::VERSION))
         .build()
         .context("Создание HTTP-клиента")?;
     let resp = client
@@ -261,6 +280,10 @@ fn is_archive(name: &str) -> bool {
         || name.ends_with(".tar")
 }
 
+fn is_archive_kind(kind: &str) -> bool {
+    matches!(kind, "zip" | "tar" | "tar.gz" | "tar.xz" | "tar.zst")
+}
+
 fn guess_archive_kind(url: &str) -> &'static str {
     let u = url.to_lowercase();
     if u.ends_with(".zip") {
@@ -289,19 +312,39 @@ async fn fetch_blob_for_add(
         if !path.exists() {
             bail!("Локальный файл не найден: {}", path.display());
         }
-        let bytes = std::fs::read(path)?;
-        let sha256 = hex::encode(Sha256::digest(&bytes));
+        let mut file = std::fs::File::open(path)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 65536];
+        let mut size = 0u64;
+        loop {
+            let n = std::io::Read::read(&mut file, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            size += n as u64;
+        }
+        let sha256 = hex::encode(hasher.finalize());
         let dest = cache.blob_path(&sha256);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
         if !dest.exists() {
-            std::fs::write(&dest, &bytes)?;
+            let tmp = dest.with_extension(format!("tmp-{}", std::process::id()));
+            std::fs::copy(path, &tmp)?;
+            if let Err(e) = std::fs::rename(&tmp, &dest) {
+                let _ = std::fs::remove_file(&tmp);
+                if !dest.exists() {
+                    return Err(e.into());
+                }
+            }
         }
+        drop(file);
+        cache.record_blob(&sha256, asset_url, size as i64)?;
         Ok(FetchedBlob {
             sha256,
             path: dest,
-            size: bytes.len() as u64,
+            size,
             from_cache: false,
         })
     }

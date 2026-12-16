@@ -14,7 +14,7 @@ use ratatui::{
     },
     Frame, Terminal,
 };
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,13 +24,14 @@ use tokio::sync::mpsc;
 use fastinit_core::bundle::{create_bundle, BundleOptions};
 use fastinit_core::cache::{BlobInfo, Cache, ProgressFn};
 use fastinit_core::config::Config;
-use fastinit_core::db::Db;
+use fastinit_core::db::{Db, ToolchainRow};
 use fastinit_core::group::{Group, GroupRegistry};
 use fastinit_core::installer::Installer;
 use fastinit_core::paths;
 use fastinit_core::probe::{probe_recipe, ProbeResult, Status};
 use fastinit_core::profile::Profile;
 use fastinit_core::recipe::{current_platform, RecipeRegistry};
+use fastinit_core::shell::{activation_hint, Shell};
 
 const CYAN: Color = Color::Rgb(0, 255, 224);
 const MAGENTA: Color = Color::Rgb(255, 45, 149);
@@ -64,9 +65,99 @@ enum PendingAction {
     Cache,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProfileMenuAction {
+    Activate,
+    AddToolchain,
+    RemoveToolchain,
+    SetEnv,
+    Rename,
+    Delete,
+    Close,
+}
+
+impl ProfileMenuAction {
+    const ALL: [ProfileMenuAction; 7] = [
+        ProfileMenuAction::Activate,
+        ProfileMenuAction::AddToolchain,
+        ProfileMenuAction::RemoveToolchain,
+        ProfileMenuAction::SetEnv,
+        ProfileMenuAction::Rename,
+        ProfileMenuAction::Delete,
+        ProfileMenuAction::Close,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            ProfileMenuAction::Activate => "Сделать активным",
+            ProfileMenuAction::AddToolchain => "Добавить тулчейн",
+            ProfileMenuAction::RemoveToolchain => "Удалить тулчейн",
+            ProfileMenuAction::SetEnv => "Задать переменную окружения",
+            ProfileMenuAction::Rename => "Переименовать профиль",
+            ProfileMenuAction::Delete => "Удалить профиль",
+            ProfileMenuAction::Close => "Закрыть",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PickMode {
+    AddToolchain,
+    RemoveToolchain,
+}
+
+#[derive(Clone)]
+enum InputAction {
+    CreateProfile,
+    RenameProfile { old: String },
+    SetEnv { profile: String },
+}
+
 #[derive(Clone)]
 enum Modal {
     None,
+    /// Actions for a toolchain that is already downloaded/installed.
+    ToolchainMenu {
+        name: String,
+        version: String,
+        selected: usize,
+    },
+    /// Version list for a toolchain.
+    VersionPicker {
+        name: String,
+        selected: usize,
+    },
+    /// Installed versions of a toolchain, to uninstall one.
+    UninstallPicker {
+        name: String,
+        versions: Vec<String>,
+        selected: usize,
+    },
+    ProfileMenu {
+        profile: String,
+        selected: usize,
+    },
+    PickTool {
+        profile: String,
+        mode: PickMode,
+        items: Vec<String>,
+        selected: usize,
+    },
+    PickVersion {
+        profile: String,
+        tool: String,
+        versions: Vec<String>,
+        selected: usize,
+    },
+    Input {
+        title: String,
+        prompt: String,
+        buffer: String,
+        action: InputAction,
+    },
+    ConfirmDeleteProfile {
+        name: String,
+    },
     ConfirmClearCache,
     ConfirmDeleteBlob {
         sha256: String,
@@ -88,6 +179,7 @@ struct App {
     onboarding: Option<OnboardingStep>,
     onboarding_selection: Vec<bool>,
     onboarding_names: Vec<String>,
+    onboarding_cursor: usize,
     probes: Vec<ProbeResult>,
     dashboard_selected: usize,
     log: Vec<String>,
@@ -101,13 +193,15 @@ struct App {
     groups_selected: usize,
     cache: Arc<Cache>,
     cache_blobs: Vec<BlobInfo>,
+    cached_urls: HashSet<String>,
     cache_selected: usize,
+    installed_rows: Vec<ToolchainRow>,
     installer: Installer,
     db: Arc<Db>,
     should_quit: bool,
     install_rx: Option<mpsc::UnboundedReceiver<InstallMsg>>,
     installing: Option<InstallProgress>,
-    install_queue: VecDeque<(String, PendingAction)>,
+    install_queue: VecDeque<(String, Option<String>, PendingAction)>,
     bundle_rx: Option<mpsc::UnboundedReceiver<BundleMsg>>,
     bundle_creating: bool,
     modal: Modal,
@@ -131,6 +225,7 @@ enum InstallMsg {
     },
     Done {
         name: String,
+        version: String,
         ok: bool,
         msg: String,
         was_install: bool,
@@ -154,7 +249,9 @@ impl App {
         let registry = Arc::new(RecipeRegistry::load()?);
         let group_registry = Arc::new(GroupRegistry::load()?);
         let installer = Installer::new(cache.clone(), db.clone(), registry.clone());
-        let config = Config::load()?;
+        Profile::ensure_default_profile()?;
+        let mut config = Config::load()?;
+        Profile::ensure_config_profile(&mut config)?;
         let profiles = Profile::list()?;
         let profiles_data = profiles
             .iter()
@@ -181,6 +278,7 @@ impl App {
             onboarding,
             onboarding_selection,
             onboarding_names,
+            onboarding_cursor: 0,
             probes: Vec::new(),
             dashboard_selected: 0,
             log: vec!["Добро пожаловать в fastinit!".into()],
@@ -194,7 +292,9 @@ impl App {
             groups_selected: 0,
             cache,
             cache_blobs: Vec::new(),
+            cached_urls: HashSet::new(),
             cache_selected: 0,
+            installed_rows: Vec::new(),
             installer,
             db,
             should_quit: false,
@@ -227,9 +327,26 @@ impl App {
 
     fn refresh_cache(&mut self) -> Result<()> {
         self.cache_blobs = self.cache.list_blobs()?;
+        self.cached_urls = self
+            .cache_blobs
+            .iter()
+            .filter(|b| self.cache.get(&b.sha256).is_some())
+            .flat_map(|b| {
+                let mut urls = b.urls.clone();
+                if !urls.contains(&b.url) {
+                    urls.push(b.url.clone());
+                }
+                urls
+            })
+            .collect();
         if self.cache_selected >= self.cache_blobs.len() {
             self.cache_selected = 0;
         }
+        Ok(())
+    }
+
+    fn refresh_installed(&mut self) -> Result<()> {
+        self.installed_rows = self.db.list_toolchains()?;
         Ok(())
     }
 
@@ -241,6 +358,18 @@ impl App {
         }
     }
 
+    /// True when the given version's asset is present in the blob cache.
+    fn is_cached_version(&self, name: &str, version: &str) -> bool {
+        let Some(recipe) = self.registry.get(name) else {
+            return false;
+        };
+        let Some(asset) = recipe.asset_for_platform(version, current_platform()) else {
+            return false;
+        };
+        self.cached_urls.contains(&asset.url)
+    }
+
+    /// True when the latest version of the toolchain is in the blob cache.
     fn is_cached(&self, name: &str) -> bool {
         let Some(recipe) = self.registry.get(name) else {
             return false;
@@ -248,14 +377,69 @@ impl App {
         let Some(version) = recipe.latest_version() else {
             return false;
         };
-        let Some(asset) = recipe.asset_for_platform(version, current_platform()) else {
-            return false;
-        };
-        self.db
-            .find_blob_by_url(&asset.url)
-            .ok()
-            .flatten()
-            .is_some()
+        self.is_cached_version(name, version)
+    }
+
+    /// True when any installed version of the toolchain is known to fastinit.
+    fn has_installed(&self, name: &str) -> bool {
+        self.installed_rows.iter().any(|r| r.name == name)
+    }
+
+    fn installed_versions(&self, name: &str) -> Vec<String> {
+        let mut versions: Vec<String> = self
+            .installed_rows
+            .iter()
+            .filter(|r| r.name == name)
+            .map(|r| r.version.clone())
+            .collect();
+        versions.sort_by(|a, b| fastinit_core::recipe::version_cmp(a, b));
+        versions
+    }
+
+    /// "Already downloaded" state: installed via fastinit, or its asset is in
+    /// the cache.
+    fn is_downloaded(&self, name: &str) -> bool {
+        self.has_installed(name) || self.is_cached(name)
+    }
+
+    /// Latest version that is already installed (or the recipe latest).
+    fn preferred_version(&self, name: &str) -> String {
+        let installed = self.installed_versions(name);
+        let latest = self
+            .registry
+            .get(name)
+            .and_then(|r| r.latest_version())
+            .map(|s| s.to_string());
+        match latest {
+            Some(latest) if installed.contains(&latest) => latest,
+            Some(latest) => {
+                let cached = self
+                    .registry
+                    .get(name)
+                    .and_then(|r| {
+                        r.versions
+                            .keys()
+                            .filter(|v| self.is_cached_version(name, v))
+                            .max_by(|a, b| fastinit_core::recipe::version_cmp(a, b))
+                            .cloned()
+                    });
+                cached.or_else(|| installed.last().cloned()).unwrap_or(latest)
+            }
+            None => installed.last().cloned().unwrap_or_else(|| "?".to_string()),
+        }
+    }
+
+    fn reload_profiles(&mut self) -> Result<()> {
+        self.profiles = Profile::list()?;
+        self.profiles_data = self
+            .profiles
+            .iter()
+            .filter_map(|name| Profile::load(name).ok().flatten())
+            .collect();
+        if self.profiles_selected >= self.profiles.len() {
+            self.profiles_selected = self.profiles.len().saturating_sub(1);
+        }
+        Ok(())
     }
 
     fn is_in_system(&self, name: &str) -> bool {
@@ -277,24 +461,28 @@ impl App {
     }
 
     fn spawn_install(&mut self, name: String) {
-        self.enqueue_action(name, PendingAction::Install);
+        self.enqueue_action(name, None, PendingAction::Install);
     }
 
     fn spawn_cache(&mut self, name: String) {
-        self.enqueue_action(name, PendingAction::Cache);
+        self.enqueue_action(name, None, PendingAction::Cache);
     }
 
-    fn enqueue_action(&mut self, name: String, action: PendingAction) {
+    fn enqueue_action(&mut self, name: String, version: Option<String>, action: PendingAction) {
         if self.installing.is_some() {
-            if !self.install_queue.iter().any(|(n, _)| n == &name) {
-                self.install_queue.push_back((name, action));
+            if !self
+                .install_queue
+                .iter()
+                .any(|(n, v, _)| n == &name && v == &version)
+            {
+                self.install_queue.push_back((name, version, action));
             }
             return;
         }
-        self.start_action(name, action);
+        self.start_action(name, version, action);
     }
 
-    fn start_action(&mut self, name: String, action: PendingAction) {
+    fn start_action(&mut self, name: String, version: Option<String>, action: PendingAction) {
         let (tx, rx) = mpsc::unbounded_channel();
         self.install_rx = Some(rx);
         self.installing = Some(InstallProgress {
@@ -302,9 +490,13 @@ impl App {
             downloaded: 0,
             total: None,
         });
+        let label = match &version {
+            Some(v) => format!("{}@{}", name, v),
+            None => name.clone(),
+        };
         match action {
-            PendingAction::Install => self.push_log(format!("→ Устанавливаем {}", name)),
-            PendingAction::Cache => self.push_log(format!("→ Кешируем {}", name)),
+            PendingAction::Install => self.push_log(format!("→ Устанавливаем {}", label)),
+            PendingAction::Cache => self.push_log(format!("→ Кешируем {}", label)),
         }
 
         let installer = self.installer.clone();
@@ -323,11 +515,14 @@ impl App {
         tokio::spawn(async move {
             match action {
                 PendingAction::Install => {
-                    let result = installer.install(&name, None, Some(progress), false).await;
+                    let result = installer
+                        .install(&name, version.as_deref(), Some(progress), false)
+                        .await;
                     match result {
                         Ok(tc) => {
                             let _ = tx.send(InstallMsg::Done {
                                 name: tc.name,
+                                version: tc.version.clone(),
                                 ok: true,
                                 msg: format!(
                                     "{} установлен ({})",
@@ -340,6 +535,7 @@ impl App {
                         Err(e) => {
                             let _ = tx.send(InstallMsg::Done {
                                 name,
+                                version: version.unwrap_or_default(),
                                 ok: false,
                                 msg: format!("{}", e),
                                 was_install,
@@ -348,7 +544,9 @@ impl App {
                     }
                 }
                 PendingAction::Cache => {
-                    let result = installer.cache_only(&name, None, Some(progress)).await;
+                    let result = installer
+                        .cache_only(&name, version.as_deref(), Some(progress))
+                        .await;
                     match result {
                         Ok(blob) => {
                             let preview = if blob.sha256.len() >= 12 {
@@ -358,6 +556,7 @@ impl App {
                             };
                             let _ = tx.send(InstallMsg::Done {
                                 name,
+                                version: version.unwrap_or_default(),
                                 ok: true,
                                 msg: format!(
                                     "закешировано ({:.1} MB, sha256: {}…)",
@@ -370,6 +569,7 @@ impl App {
                         Err(e) => {
                             let _ = tx.send(InstallMsg::Done {
                                 name,
+                                version: version.unwrap_or_default(),
                                 ok: false,
                                 msg: format!("{}", e),
                                 was_install,
@@ -541,6 +741,7 @@ impl App {
                 }
                 InstallMsg::Done {
                     name,
+                    version,
                     ok,
                     msg,
                     was_install,
@@ -548,21 +749,34 @@ impl App {
                     self.installing = None;
                     self.install_rx = None;
                     if ok {
-                        self.push_log(format!("✅ {}: {}", name, msg));
+                        let label = if version.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{}@{}", name, version)
+                        };
+                        self.push_log(format!("✅ {}: {}", label, msg));
                         if was_install {
                             if let Some(pos) = self.probes.iter().position(|p| p.name == name) {
                                 self.probes[pos].status = Status::Ok;
-                                self.probes[pos].found_version =
-                                    self.probes[pos].recommended_version.clone();
+                                if !version.is_empty() {
+                                    self.probes[pos].found_version = Some(version.clone());
+                                } else {
+                                    self.probes[pos].found_version =
+                                        self.probes[pos].recommended_version.clone();
+                                }
                                 self.probes[pos].friendly_hint =
                                     Some("Установлено в fastinit".to_string());
                             }
                         }
+                        let _ = self.refresh_cache();
+                        let _ = self.refresh_installed();
                     } else {
                         self.push_log(format!("❌ {}: {}", name, msg));
                     }
-                    if let Some((next_name, next_action)) = self.install_queue.pop_front() {
-                        self.start_action(next_name, next_action);
+                    if let Some((next_name, next_version, next_action)) =
+                        self.install_queue.pop_front()
+                    {
+                        self.start_action(next_name, next_version, next_action);
                     }
                 }
             }
@@ -605,13 +819,21 @@ impl App {
 }
 
 pub async fn run() -> Result<()> {
+    // Создаём App ДО входа в alternate screen: иначе ошибка (например, база
+    // недоступна на запись) попадает в скрытый буфер и выглядит как «мелькнула
+    // загрузка и всё закрылось» — пользователь не видит ни текста, ни причины.
+    let mut app = App::new()?;
+    app.refresh_probes().await?;
+    app.refresh_cache()?;
+    app.refresh_installed()?;
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let result = run_loop(&mut terminal).await;
+    let result = run_loop(&mut terminal, app).await;
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -620,11 +842,10 @@ pub async fn run() -> Result<()> {
     result
 }
 
-async fn run_loop<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>) -> Result<()> {
-    let mut app = App::new()?;
-    app.refresh_probes().await?;
-    app.refresh_cache()?;
-
+async fn run_loop<B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
+    mut app: App,
+) -> Result<()> {
     loop {
         terminal.draw(|f| draw(f, &app))?;
         app.drain_install_msgs();
@@ -673,6 +894,22 @@ async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
             let _ = app.refresh_cache();
         }
         KeyCode::Char('6') => app.screen = Screen::Settings,
+        KeyCode::Char('n') if app.screen == Screen::Profiles => {
+            app.modal = Modal::Input {
+                title: "Новый профиль".to_string(),
+                prompt: "Имя (латиница, цифры, - и _):".to_string(),
+                buffer: String::new(),
+                action: InputAction::CreateProfile,
+            };
+        }
+        KeyCode::Char('m') if app.screen == Screen::Profiles => {
+            if let Some(profile) = app.profiles.get(app.profiles_selected).cloned() {
+                app.modal = Modal::ProfileMenu {
+                    profile,
+                    selected: 0,
+                };
+            }
+        }
         KeyCode::Tab => {
             app.screen = match app.screen {
                 Screen::Groups => Screen::Dashboard,
@@ -753,6 +990,60 @@ async fn handle_modal_key(app: &mut App, key: KeyEvent) -> Result<()> {
     let snapshot = app.modal.clone();
     match snapshot {
         Modal::None => Ok(()),
+        Modal::ToolchainMenu {
+            name,
+            version,
+            selected,
+        } => handle_toolchain_menu_key(app, key, name, version, selected),
+        Modal::VersionPicker { name, selected } => {
+            handle_version_picker_key(app, key, name, selected)
+        }
+        Modal::UninstallPicker {
+            name,
+            versions,
+            selected,
+        } => handle_uninstall_picker_key(app, key, name, versions, selected).await,
+        Modal::ProfileMenu { profile, selected } => {
+            handle_profile_menu_key(app, key, profile, selected)
+        }
+        Modal::PickTool {
+            profile,
+            mode,
+            items,
+            selected,
+        } => handle_pick_tool_key(app, key, profile, mode, items, selected),
+        Modal::PickVersion {
+            profile,
+            tool,
+            versions,
+            selected,
+        } => handle_pick_version_key(app, key, profile, tool, versions, selected),
+        Modal::Input {
+            title,
+            prompt,
+            buffer,
+            action,
+        } => handle_input_key(app, key, title, prompt, buffer, action),
+        Modal::ConfirmDeleteProfile { name } => match key.code {
+            KeyCode::Enter => {
+                match Profile::delete_and_fix_config(&name) {
+                    Ok(true) => {
+                        app.push_log(format!("🗑️ Профиль '{}' удалён", name));
+                        app.config = Config::load().unwrap_or_else(|_| app.config.clone());
+                        let _ = app.reload_profiles();
+                    }
+                    Ok(false) => app.push_log(format!("Профиль '{}' не найден", name)),
+                    Err(e) => app.push_log(format!("❌ Удаление профиля: {}", e)),
+                }
+                app.modal = Modal::None;
+                Ok(())
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.modal = Modal::None;
+                Ok(())
+            }
+            _ => Ok(()),
+        },
         Modal::ConfirmClearCache => match key.code {
             KeyCode::Enter => {
                 match app.cache.clear_all() {
@@ -899,6 +1190,14 @@ async fn handle_enter(app: &mut App) -> Result<()> {
                 smart_action(app, name);
             }
         }
+        Screen::Profiles => {
+            if let Some(profile) = app.profiles.get(app.profiles_selected).cloned() {
+                app.modal = Modal::ProfileMenu {
+                    profile,
+                    selected: 0,
+                };
+            }
+        }
         Screen::Cache => {
             if let Some(blob) = app.cache_blobs.get(app.cache_selected).cloned() {
                 app.modal = Modal::ConfirmDeleteBlob {
@@ -915,6 +1214,15 @@ async fn handle_enter(app: &mut App) -> Result<()> {
 }
 
 fn smart_action(app: &mut App, name: String) {
+    if app.is_downloaded(&name) {
+        let version = app.preferred_version(&name);
+        app.modal = Modal::ToolchainMenu {
+            name,
+            version,
+            selected: 0,
+        };
+        return;
+    }
     let in_system = app.is_in_system(&name);
     let cached = app.is_cached(&name);
 
@@ -926,6 +1234,530 @@ fn smart_action(app: &mut App, name: String) {
     } else {
         app.spawn_install(name);
     }
+}
+
+fn toolchain_menu_items(app: &App, name: &str, version: &str) -> Vec<&'static str> {
+    let mut items = Vec::new();
+    if app.is_cached_version(name, version) {
+        items.push("Установить из кеша (переустановить)");
+    } else {
+        items.push("Установить");
+        items.push("Закешировать без установки");
+    }
+    items.push("Выбрать другую версию");
+    if app.has_installed(name) {
+        items.push("Удалить установленную версию");
+    }
+    items.push("Закрыть");
+    items
+}
+
+fn handle_toolchain_menu_key(
+    app: &mut App,
+    key: KeyEvent,
+    name: String,
+    version: String,
+    selected: usize,
+) -> Result<()> {
+    let items = toolchain_menu_items(app, &name, &version);
+    let count = items.len();
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            app.modal = Modal::None;
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.modal = Modal::ToolchainMenu {
+                name,
+                version,
+                selected: selected.saturating_sub(1),
+            };
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.modal = Modal::ToolchainMenu {
+                name,
+                version,
+                selected: (selected + 1).min(count.saturating_sub(1)),
+            };
+        }
+        KeyCode::Enter => {
+            let choice = items.get(selected).copied().unwrap_or("Закрыть");
+            app.modal = Modal::None;
+            match choice {
+                "Установить" | "Установить из кеша (переустановить)" => {
+                    app.enqueue_action(name, Some(version), PendingAction::Install);
+                }
+                "Закешировать без установки" => {
+                    app.enqueue_action(name, Some(version), PendingAction::Cache);
+                }
+                "Выбрать другую версию" => {
+                    app.modal = Modal::VersionPicker { name, selected: 0 };
+                }
+                "Удалить установленную версию" => {
+                    let versions = app.installed_versions(&name);
+                    if versions.is_empty() {
+                        app.push_log(format!("У {} нет установленных версий", name));
+                    } else {
+                        app.modal = Modal::UninstallPicker {
+                            name,
+                            versions,
+                            selected: 0,
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn version_list(app: &App, name: &str) -> Vec<String> {
+    app.registry
+        .get(name)
+        .map(|r| {
+            let mut v: Vec<String> = r.versions.keys().cloned().collect();
+            v.sort_by(|a, b| fastinit_core::recipe::version_cmp(b, a));
+            v
+        })
+        .unwrap_or_default()
+}
+
+fn handle_version_picker_key(
+    app: &mut App,
+    key: KeyEvent,
+    name: String,
+    selected: usize,
+) -> Result<()> {
+    let versions = version_list(app, &name);
+    if versions.is_empty() {
+        app.modal = Modal::None;
+        return Ok(());
+    }
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => app.modal = Modal::None,
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.modal = Modal::VersionPicker {
+                name,
+                selected: selected.saturating_sub(1),
+            };
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.modal = Modal::VersionPicker {
+                name,
+                selected: (selected + 1).min(versions.len() - 1),
+            };
+        }
+        KeyCode::Enter => {
+            if let Some(version) = versions.get(selected).cloned() {
+                app.modal = Modal::ToolchainMenu {
+                    name,
+                    version,
+                    selected: 0,
+                };
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn handle_uninstall_picker_key(
+    app: &mut App,
+    key: KeyEvent,
+    name: String,
+    versions: Vec<String>,
+    selected: usize,
+) -> Result<()> {
+    if versions.is_empty() {
+        app.modal = Modal::None;
+        return Ok(());
+    }
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => app.modal = Modal::None,
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.modal = Modal::UninstallPicker {
+                name,
+                versions,
+                selected: selected.saturating_sub(1),
+            };
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.modal = Modal::UninstallPicker {
+                name,
+                versions: versions.clone(),
+                selected: (selected + 1).min(versions.len() - 1),
+            };
+        }
+        KeyCode::Enter => {
+            let Some(version) = versions.get(selected).cloned() else {
+                return Ok(());
+            };
+            let result = app.installer.uninstall_sync(&name, &version);
+            match result {
+                Ok(true) => app.push_log(format!("🗑️ Удалён {}@{}", name, version)),
+                Ok(false) => app.push_log(format!("{}@{} не найден в базе", name, version)),
+                Err(e) => app.push_log(format!("❌ Удаление {}@{}: {}", name, version, e)),
+            }
+            app.refresh_probes().await?;
+            let _ = app.refresh_installed();
+            let _ = app.refresh_cache();
+            app.modal = Modal::None;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn handle_profile_menu_key(
+    app: &mut App,
+    key: KeyEvent,
+    profile: String,
+    selected: usize,
+) -> Result<()> {
+    let count = ProfileMenuAction::ALL.len();
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => app.modal = Modal::None,
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.modal = Modal::ProfileMenu {
+                profile,
+                selected: selected.saturating_sub(1),
+            };
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.modal = Modal::ProfileMenu {
+                profile,
+                selected: (selected + 1).min(count - 1),
+            };
+        }
+        KeyCode::Enter => {
+            let action = ProfileMenuAction::ALL
+                .get(selected)
+                .copied()
+                .unwrap_or(ProfileMenuAction::Close);
+            match action {
+                ProfileMenuAction::Activate => {
+                    match Profile::set_default(&profile) {
+                        Ok(()) => {
+                            app.config.default_profile = profile.clone();
+                            app.push_log(format!("⭐ Активный профиль: {}", profile));
+                        }
+                        Err(e) => app.push_log(format!("❌ {}", e)),
+                    }
+                    app.modal = Modal::None;
+                }
+                ProfileMenuAction::AddToolchain => {
+                    let items: Vec<String> = app
+                        .recipe_names
+                        .iter()
+                        .filter(|n| {
+                            app.profiles_data
+                                .iter()
+                                .find(|p| p.name == profile)
+                                .map(|p| !p.toolchains.iter().any(|t| &t.name == *n))
+                                .unwrap_or(true)
+                        })
+                        .cloned()
+                        .collect();
+                    if items.is_empty() {
+                        app.push_log("Нет доступных тулчейнов для добавления".into());
+                        app.modal = Modal::None;
+                    } else {
+                        app.modal = Modal::PickTool {
+                            profile,
+                            mode: PickMode::AddToolchain,
+                            items,
+                            selected: 0,
+                        };
+                    }
+                }
+                ProfileMenuAction::RemoveToolchain => {
+                    let items: Vec<String> = app
+                        .profiles_data
+                        .iter()
+                        .find(|p| p.name == profile)
+                        .map(|p| p.toolchains.iter().map(|t| t.name.clone()).collect())
+                        .unwrap_or_default();
+                    if items.is_empty() {
+                        app.push_log("В профиле нет тулчейнов".into());
+                        app.modal = Modal::None;
+                    } else {
+                        app.modal = Modal::PickTool {
+                            profile,
+                            mode: PickMode::RemoveToolchain,
+                            items,
+                            selected: 0,
+                        };
+                    }
+                }
+                ProfileMenuAction::SetEnv => {
+                    app.modal = Modal::Input {
+                        title: format!("Профиль {}", profile),
+                        prompt: "KEY=VALUE:".to_string(),
+                        buffer: String::new(),
+                        action: InputAction::SetEnv { profile },
+                    };
+                }
+                ProfileMenuAction::Rename => {
+                    app.modal = Modal::Input {
+                        title: format!("Переименовать '{}'", profile),
+                        prompt: "Новое имя:".to_string(),
+                        buffer: String::new(),
+                        action: InputAction::RenameProfile { old: profile },
+                    };
+                }
+                ProfileMenuAction::Delete => {
+                    app.modal = Modal::ConfirmDeleteProfile { name: profile };
+                }
+                ProfileMenuAction::Close => app.modal = Modal::None,
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn handle_pick_tool_key(
+    app: &mut App,
+    key: KeyEvent,
+    profile: String,
+    mode: PickMode,
+    items: Vec<String>,
+    selected: usize,
+) -> Result<()> {
+    if items.is_empty() {
+        app.modal = Modal::None;
+        return Ok(());
+    }
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => app.modal = Modal::None,
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.modal = Modal::PickTool {
+                profile,
+                mode,
+                items,
+                selected: selected.saturating_sub(1),
+            };
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.modal = Modal::PickTool {
+                profile,
+                mode,
+                items: items.clone(),
+                selected: (selected + 1).min(items.len() - 1),
+            };
+        }
+        KeyCode::Enter => {
+            let Some(tool) = items.get(selected).cloned() else {
+                return Ok(());
+            };
+            match mode {
+                PickMode::AddToolchain => {
+                    let versions = version_list(app, &tool);
+                    if versions.is_empty() {
+                        app.push_log(format!("У '{}' нет доступных версий", tool));
+                        app.modal = Modal::None;
+                    } else {
+                        app.modal = Modal::PickVersion {
+                            profile,
+                            tool,
+                            versions,
+                            selected: 0,
+                        };
+                    }
+                }
+                PickMode::RemoveToolchain => {
+                    match update_profile(app, &profile, |p| {
+                        if p.remove_toolchain(&tool) {
+                            p.save()
+                        } else {
+                            Ok(())
+                        }
+                    }) {
+                        Ok(()) => app.push_log(format!(
+                            "✅ {} удалён из профиля '{}'",
+                            tool, profile
+                        )),
+                        Err(e) => app.push_log(format!("❌ {}", e)),
+                    }
+                    app.modal = Modal::None;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn handle_pick_version_key(
+    app: &mut App,
+    key: KeyEvent,
+    profile: String,
+    tool: String,
+    versions: Vec<String>,
+    selected: usize,
+) -> Result<()> {
+    if versions.is_empty() {
+        app.modal = Modal::None;
+        return Ok(());
+    }
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => app.modal = Modal::None,
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.modal = Modal::PickVersion {
+                profile,
+                tool,
+                versions,
+                selected: selected.saturating_sub(1),
+            };
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.modal = Modal::PickVersion {
+                profile,
+                tool,
+                versions: versions.clone(),
+                selected: (selected + 1).min(versions.len() - 1),
+            };
+        }
+        KeyCode::Enter => {
+            let Some(version) = versions.get(selected).cloned() else {
+                return Ok(());
+            };
+            match update_profile(app, &profile, |p| {
+                p.add_toolchain(&tool, &version);
+                p.save()
+            }) {
+                Ok(()) => app.push_log(format!(
+                    "✅ {}@{} добавлен в профиль '{}'",
+                    tool, version, profile
+                )),
+                Err(e) => app.push_log(format!("❌ {}", e)),
+            }
+            app.modal = Modal::None;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Apply a change to a profile file and reload the in-memory list.
+fn update_profile<F: FnOnce(&mut Profile) -> Result<()>>(
+    app: &mut App,
+    name: &str,
+    change: F,
+) -> Result<()> {
+    let Some(mut profile) = Profile::load(name)? else {
+        return Err(anyhow::anyhow!("Профиль '{}' не найден", name));
+    };
+    change(&mut profile)?;
+    app.reload_profiles()
+}
+
+fn handle_input_key(
+    app: &mut App,
+    key: KeyEvent,
+    title: String,
+    prompt: String,
+    mut buffer: String,
+    action: InputAction,
+) -> Result<()> {
+    match key.code {
+        KeyCode::Esc => {
+            app.modal = Modal::None;
+        }
+        KeyCode::Backspace => {
+            buffer.pop();
+            app.modal = Modal::Input {
+                title,
+                prompt,
+                buffer,
+                action,
+            };
+        }
+        KeyCode::Char(c) => {
+            if buffer.len() < 256 {
+                buffer.push(c);
+            }
+            app.modal = Modal::Input {
+                title,
+                prompt,
+                buffer,
+                action,
+            };
+        }
+        KeyCode::Enter => {
+            let text = buffer.trim().to_string();
+            let mut ok = true;
+            match action {
+                InputAction::CreateProfile => {
+                    match Profile::create(&text) {
+                        Ok(_) => {
+                            app.push_log(format!("✅ Профиль '{}' создан", text));
+                            let _ = app.reload_profiles();
+                        }
+                        Err(e) => {
+                            app.push_log(format!("❌ {}", e));
+                            ok = false;
+                        }
+                    }
+                }
+                InputAction::RenameProfile { old } => {
+                    match Profile::rename_and_fix_config(&old, &text) {
+                        Ok(p) => {
+                            app.config.default_profile = Config::load()
+                                .map(|c| c.default_profile)
+                                .unwrap_or_else(|_| app.config.default_profile.clone());
+                            app.push_log(format!(
+                                "✅ Профиль '{}' переименован в '{}'",
+                                old, p.name
+                            ));
+                            let _ = app.reload_profiles();
+                        }
+                        Err(e) => {
+                            app.push_log(format!("❌ {}", e));
+                            ok = false;
+                        }
+                    }
+                }
+                InputAction::SetEnv { profile } => {
+                    // A value may itself contain '=', so split only on the first.
+                    match text.split_once('=') {
+                        Some((k, v)) => {
+                            let k = k.trim().to_string();
+                            let v = v.trim().to_string();
+                            if k.is_empty() {
+                                app.push_log("❌ Формат: KEY=VALUE".into());
+                                ok = false;
+                            } else {
+                                match update_profile(app, &profile, |p| {
+                                    p.set_env(&k, &v)?;
+                                    p.save()
+                                }) {
+                                    Ok(()) => app.push_log(format!(
+                                        "✅ {}={} в профиле '{}'",
+                                        k, v, profile
+                                    )),
+                                    Err(e) => {
+                                        app.push_log(format!("❌ {}", e));
+                                        ok = false;
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            app.push_log("❌ Формат: KEY=VALUE".into());
+                            ok = false;
+                        }
+                    }
+                }
+            }
+            if ok {
+                app.modal = Modal::None;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 async fn handle_onboarding_key(app: &mut App, key: KeyEvent, step: OnboardingStep) -> Result<()> {
@@ -950,6 +1782,19 @@ async fn handle_onboarding_key(app: &mut App, key: KeyEvent, step: OnboardingSte
                     .filter(|(_, &sel)| sel)
                     .map(|(n, _)| n.clone())
                     .collect();
+                // Remember the chosen tools in the default profile.
+                let profile_name = app.config.default_profile.clone();
+                if let Ok(Some(mut profile)) = Profile::load(&profile_name) {
+                    for name in &to_install {
+                        if let Some(recipe) = app.registry.get(name) {
+                            if let Some(version) = recipe.latest_version() {
+                                profile.add_toolchain(name, version);
+                            }
+                        }
+                    }
+                    let _ = profile.save();
+                    let _ = app.reload_profiles();
+                }
                 app.onboarding = Some(OnboardingStep::Done);
                 for name in to_install {
                     if app.registry.get(&name).is_some() && !app.is_in_system(&name) {
@@ -962,9 +1807,18 @@ async fn handle_onboarding_key(app: &mut App, key: KeyEvent, step: OnboardingSte
                 app.config.save()?;
                 app.onboarding = None;
             }
-            KeyCode::Up | KeyCode::Char('k') => {}
-            KeyCode::Down | KeyCode::Char('j') => {}
-            KeyCode::Char(' ') => {}
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.onboarding_cursor = app.onboarding_cursor.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.onboarding_cursor =
+                    (app.onboarding_cursor + 1).min(app.onboarding_names.len().saturating_sub(1));
+            }
+            KeyCode::Char(' ') => {
+                if let Some(sel) = app.onboarding_selection.get_mut(app.onboarding_cursor) {
+                    *sel = !*sel;
+                }
+            }
             _ => {}
         },
         OnboardingStep::Done => match key.code {
@@ -1201,7 +2055,10 @@ fn draw_groups(f: &mut Frame, app: &App, area: Rect) {
                 ("—", MUTED)
             };
             let in_sys = app.is_in_system(tool_name);
-            let action = if in_sys && cached {
+            let downloaded = app.is_downloaded(tool_name);
+            let action = if downloaded {
+                "выбрать / версия"
+            } else if in_sys && cached {
                 "✓ готово"
             } else if in_sys {
                 "кешировать"
@@ -1317,7 +2174,9 @@ fn draw_dashboard(f: &mut Frame, app: &App, area: Rect) {
             } else {
                 ("—", MUTED)
             };
-            let action = if app.is_in_system(&p.name) && cached {
+            let action = if app.is_downloaded(&p.name) {
+                "выбрать / версия"
+            } else if app.is_in_system(&p.name) && cached {
                 "✓ готово"
             } else if app.is_in_system(&p.name) {
                 "кешировать"
@@ -1350,7 +2209,7 @@ fn draw_dashboard(f: &mut Frame, app: &App, area: Rect) {
 
     let widths = [
         Constraint::Length(2),
-        Constraint::Length(14),
+        Constraint::Length(22),
         Constraint::Length(12),
         Constraint::Length(8),
         Constraint::Length(5),
@@ -1369,7 +2228,9 @@ fn draw_profiles(f: &mut Frame, app: &App, area: Rect) {
 
     if app.profiles_data.is_empty() {
         f.render_widget(
-            Paragraph::new("Нет профилей. Создайте через `fastinit profile create <name>`.")
+            Paragraph::new(
+                "Нет профилей. Нажмите n, чтобы создать профиль, или `fastinit profile create <name>`.",
+            )
                 .style(Style::default().fg(MUTED)),
             inner,
         );
@@ -1394,7 +2255,12 @@ fn draw_profiles(f: &mut Frame, app: &App, area: Rect) {
             } else {
                 Style::default().fg(TEXT)
             };
-            ListItem::new(name.clone()).style(style)
+            let active = if *name == app.config.default_profile {
+                " ★"
+            } else {
+                ""
+            };
+            ListItem::new(format!("{}{}", name, active)).style(style)
         })
         .collect();
     let list = List::new(items).block(
@@ -1410,6 +2276,11 @@ fn draw_profiles(f: &mut Frame, app: &App, area: Rect) {
                 format!("Профиль: {}", p.name),
                 Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
             )),
+            Line::from(if p.name == app.config.default_profile {
+                Span::styled("Активный", Style::default().fg(LIME))
+            } else {
+                Span::styled("Не активный", Style::default().fg(MUTED))
+            }),
             Line::from(""),
             Line::from(Span::styled("Тулчейны:", Style::default().fg(MUTED))),
         ];
@@ -1421,13 +2292,25 @@ fn draw_profiles(f: &mut Frame, app: &App, area: Rect) {
             }
         }
         text.push(Line::from(""));
+        if !p.env.is_empty() {
+            text.push(Line::from(Span::styled("Env:", Style::default().fg(MUTED))));
+            for (k, v) in &p.env {
+                text.push(Line::from(format!("  {}={}", k, v)));
+            }
+            text.push(Line::from(""));
+        }
         text.push(Line::from(Span::styled(
             "Активация:",
             Style::default().fg(MUTED),
         )));
         text.push(Line::from(Span::styled(
-            format!("  eval \"$(fastinit profile env {})\"", p.name),
+            format!("  {}", activation_hint(&p.name, Shell::detect())),
             Style::default().fg(LIME),
+        )));
+        text.push(Line::from(""));
+        text.push(Line::from(Span::styled(
+            "Enter / m — управление профилем · n — новый профиль",
+            Style::default().fg(MUTED),
         )));
         f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), chunks[1]);
     }
@@ -1469,7 +2352,9 @@ fn draw_toolchains(f: &mut Frame, app: &App, area: Rect) {
             };
 
             let in_sys = app.is_in_system(name);
-            let action = if in_sys && cached {
+            let action = if app.is_downloaded(name) {
+                "выбрать / версия"
+            } else if in_sys && cached {
                 "✓ готово"
             } else if in_sys {
                 "кешировать"
@@ -1504,7 +2389,7 @@ fn draw_toolchains(f: &mut Frame, app: &App, area: Rect) {
 
     let widths = [
         Constraint::Length(2),
-        Constraint::Length(14),
+        Constraint::Length(22),
         Constraint::Length(10),
         Constraint::Length(8),
         Constraint::Length(5),
@@ -1558,7 +2443,7 @@ fn draw_cache(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::raw("  ·  "),
         Span::styled(
-            app.cache.root().display().to_string(),
+            app.config.cache.root.clone(),
             Style::default().fg(MUTED),
         ),
     ]);
@@ -1664,6 +2549,7 @@ fn draw_settings(f: &mut Frame, app: &App, area: Rect) {
         .unwrap_or(0);
 
     let items: Vec<ListItem> = vec![
+        ListItem::new(format!("fastinit: v{}", fastinit_core::VERSION)),
         ListItem::new(format!("FASTINIT_HOME: {}", paths_info)),
         ListItem::new(format!(
             "Кеш: {} файлов, {:.2} MB",
@@ -1796,6 +2682,33 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
 fn draw_modal(f: &mut Frame, app: &App) {
     let area = match &app.modal {
         Modal::BundleResult { .. } => centered_rect(72, 78, f.area()),
+        Modal::Input { .. } => centered_rect(60, 30, f.area()),
+        Modal::PickTool { items, .. } => centered_rect(
+            60,
+            ((items.len() as u16 + 8) * 100 / f.area().height.max(1)).clamp(25, 80),
+            f.area(),
+        ),
+        Modal::PickVersion { versions, .. } => centered_rect(
+            50,
+            ((versions.len() as u16 + 8) * 100 / f.area().height.max(1)).clamp(25, 80),
+            f.area(),
+        ),
+        Modal::UninstallPicker { versions, .. } => centered_rect(
+            50,
+            ((versions.len() as u16 + 8) * 100 / f.area().height.max(1)).clamp(25, 80),
+            f.area(),
+        ),
+        Modal::VersionPicker { name, .. } => {
+            let count = version_list(app, name).len() as u16;
+            centered_rect(
+                50,
+                ((count + 8) * 100 / f.area().height.max(1)).clamp(25, 80),
+                f.area(),
+            )
+        }
+        Modal::ToolchainMenu { .. } | Modal::ProfileMenu { .. } => {
+            centered_rect(60, 55, f.area())
+        }
         _ => centered_rect(65, 45, f.area()),
     };
     f.render_widget(Clear, area);
@@ -1807,6 +2720,325 @@ fn draw_modal(f: &mut Frame, app: &App) {
 
     match &app.modal {
         Modal::None => {}
+        Modal::ToolchainMenu {
+            name,
+            version,
+            selected,
+        } => {
+            let items = toolchain_menu_items(app, name, version);
+            let mut lines = vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!("  {} {}", name, version),
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    format!(
+                        "  {} · кеш: {} · установлено: {}",
+                        if app.is_in_system(name) { "в системе" } else { "нет в системе" },
+                        if app.is_cached_version(name, version) { "да" } else { "нет" },
+                        if app.has_installed(name) { "да" } else { "нет" }
+                    ),
+                    Style::default().fg(MUTED),
+                )),
+                Line::from(""),
+            ];
+            for (i, item) in items.iter().enumerate() {
+                let style = if i == *selected {
+                    Style::default()
+                        .bg(BG_HIGHLIGHT)
+                        .fg(CYAN)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(TEXT)
+                };
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "  {} {}",
+                        if i == *selected { "▶" } else { " " },
+                        item
+                    ),
+                    style,
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  ↑↓ выбор · Enter подтвердить · Esc закрыть",
+                Style::default().fg(MUTED),
+            )));
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(block.title(
+                Span::styled(
+                    " Действия ",
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                ),
+            ));
+            f.render_widget(p, area);
+        }
+        Modal::VersionPicker { name, selected } => {
+            let versions = version_list(app, name);
+            let mut lines = vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!("  Версии {}", name),
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+            ];
+            for (i, v) in versions.iter().enumerate() {
+                let style = if i == *selected {
+                    Style::default()
+                        .bg(BG_HIGHLIGHT)
+                        .fg(CYAN)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(TEXT)
+                };
+                let marks = format!(
+                    "{}{}",
+                    if app.is_cached_version(name, v) { "💾 " } else { "   " },
+                    if app.installed_versions(name).contains(v) { "✓" } else { "" }
+                );
+                lines.push(Line::from(Span::styled(
+                    format!("  {} {:12} {}", if i == *selected { "▶" } else { " " }, v, marks),
+                    style,
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  ↑↓ выбор · Enter выбрать · Esc закрыть",
+                Style::default().fg(MUTED),
+            )));
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(block.title(
+                Span::styled(
+                    " Выбор версии ",
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                ),
+            ));
+            f.render_widget(p, area);
+        }
+        Modal::UninstallPicker {
+            name,
+            versions,
+            selected,
+        } => {
+            let mut lines = vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!("  Удалить установленную версию {}", name),
+                    Style::default().fg(MAGENTA).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+            ];
+            for (i, v) in versions.iter().enumerate() {
+                let style = if i == *selected {
+                    Style::default()
+                        .bg(BG_HIGHLIGHT)
+                        .fg(CYAN)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(TEXT)
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("  {} {}", if i == *selected { "▶" } else { " " }, v),
+                    style,
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  ↑↓ выбор · Enter удалить · Esc отмена",
+                Style::default().fg(MUTED),
+            )));
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(block.title(
+                Span::styled(
+                    " Удаление версии ",
+                    Style::default().fg(MAGENTA).add_modifier(Modifier::BOLD),
+                ),
+            ));
+            f.render_widget(p, area);
+        }
+        Modal::ProfileMenu { profile, selected } => {
+            let mut lines = vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!("  Профиль {}", profile),
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+            ];
+            for (i, action) in ProfileMenuAction::ALL.iter().enumerate() {
+                let style = if i == *selected {
+                    Style::default()
+                        .bg(BG_HIGHLIGHT)
+                        .fg(CYAN)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(TEXT)
+                };
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "  {} {}",
+                        if i == *selected { "▶" } else { " " },
+                        action.label()
+                    ),
+                    style,
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  ↑↓ выбор · Enter · Esc закрыть",
+                Style::default().fg(MUTED),
+            )));
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(block.title(
+                Span::styled(
+                    " Управление профилем ",
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                ),
+            ));
+            f.render_widget(p, area);
+        }
+        Modal::PickTool {
+            profile,
+            mode,
+            items,
+            selected,
+        } => {
+            let mut lines = vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!(
+                        "  {} — {}",
+                        if *mode == PickMode::AddToolchain { "Добавить тулчейн" } else { "Удалить тулчейн" },
+                        profile
+                    ),
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+            ];
+            for (i, item) in items.iter().enumerate() {
+                let style = if i == *selected {
+                    Style::default()
+                        .bg(BG_HIGHLIGHT)
+                        .fg(CYAN)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(TEXT)
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("  {} {}", if i == *selected { "▶" } else { " " }, item),
+                    style,
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  ↑↓ выбор · Enter · Esc отмена",
+                Style::default().fg(MUTED),
+            )));
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(block.title(
+                Span::styled(
+                    " Тулчейны ",
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                ),
+            ));
+            f.render_widget(p, area);
+        }
+        Modal::PickVersion {
+            profile,
+            tool,
+            versions,
+            selected,
+        } => {
+            let mut lines = vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!("  {}@{} — версия", profile, tool),
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+            ];
+            for (i, v) in versions.iter().enumerate() {
+                let style = if i == *selected {
+                    Style::default()
+                        .bg(BG_HIGHLIGHT)
+                        .fg(CYAN)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(TEXT)
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("  {} {}", if i == *selected { "▶" } else { " " }, v),
+                    style,
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  ↑↓ выбор · Enter добавить · Esc отмена",
+                Style::default().fg(MUTED),
+            )));
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(block.title(
+                Span::styled(
+                    " Версия для профиля ",
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                ),
+            ));
+            f.render_widget(p, area);
+        }
+        Modal::Input {
+            title,
+            prompt,
+            buffer,
+            ..
+        } => {
+            let lines = vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!("  {}", prompt),
+                    Style::default().fg(TEXT),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!("  > {}▌", buffer),
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  Enter подтвердить · Esc отмена",
+                    Style::default().fg(MUTED),
+                )),
+            ];
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(block.title(
+                Span::styled(
+                    format!(" {} ", title),
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                ),
+            ));
+            f.render_widget(p, area);
+        }
+        Modal::ConfirmDeleteProfile { name } => {
+            let lines = vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!("  Удалить профиль '{}'?", name),
+                    Style::default().fg(MAGENTA).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  Файл профиля будет удалён. Тулчейны и кеш останутся.",
+                    Style::default().fg(MUTED),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  Enter удалить · Esc отмена",
+                    Style::default().fg(MUTED),
+                )),
+            ];
+            let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(block.title(
+                Span::styled(
+                    " Удаление профиля ",
+                    Style::default().fg(MAGENTA).add_modifier(Modifier::BOLD),
+                ),
+            ));
+            f.render_widget(p, area);
+        }
         Modal::ConfirmClearCache => {
             let total_size: i64 = app.cache_blobs.iter().map(|b| b.size).sum();
             let lines = vec![
@@ -1823,11 +3055,11 @@ fn draw_modal(f: &mut Frame, app: &App) {
                 )),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "  Тулчейны останутся на месте, но при",
+                    "  Тулчейны и используемые ими блобы останутся,",
                     Style::default().fg(MUTED),
                 )),
                 Line::from(Span::styled(
-                    "  переустановке понадобится интернет.",
+                    "  но для переустановки понадобится интернет.",
                     Style::default().fg(MUTED),
                 )),
                 Line::from(""),
@@ -2140,8 +3372,12 @@ fn draw_onboarding(f: &mut Frame, app: &App, step: OnboardingStep) {
                     Span::raw("")
                 };
                 lines.push(Line::from(vec![
-                    Span::styled(format!("  {} ", mark), Style::default().fg(color)),
-                    Span::styled(format!("{}", name), Style::default().fg(TEXT)),
+                    Span::styled(
+                        format!("  {} ", if i == app.onboarding_cursor { "▶" } else { " " }),
+                        Style::default().fg(CYAN),
+                    ),
+                    Span::styled(format!("{} ", mark), Style::default().fg(color)),
+                    Span::styled(name.to_string(), Style::default().fg(TEXT)),
                     extra,
                 ]));
             }
@@ -2154,6 +3390,9 @@ fn draw_onboarding(f: &mut Frame, app: &App, step: OnboardingStep) {
                     Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(" ] — Установить выбранное", Style::default().fg(MUTED)),
+                Span::raw("    "),
+                Span::styled("Space", Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
+                Span::styled(" — переключить", Style::default().fg(MUTED)),
                 Span::raw("    "),
                 Span::styled("[ ", Style::default().fg(MUTED)),
                 Span::styled(
@@ -2198,5 +3437,411 @@ fn draw_onboarding(f: &mut Frame, app: &App, step: OnboardingStep) {
             ];
             f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    // Tests mutate the process-wide FASTINIT_HOME env var, so run serially.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn temp_home(tag: &str) -> PathBuf {
+        // Внутри target/, а не в системном TEMP: под sandbox запись в TEMP может
+        // быть запрещена, и тесты падали бы с PermissionDenied.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|root| root.join("target"))
+            .unwrap_or_else(std::env::temp_dir)
+            .join("fastinit-test-scratch")
+            .join(format!(
+                "tui-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn downloaded_toolchain_opens_action_modal() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = temp_home("modal");
+        std::env::set_var("FASTINIT_HOME", &home);
+
+        let mut app = App::new().unwrap();
+        app.db
+            .insert_toolchain("python", "3.12.4", "somewhere", "sha")
+            .unwrap();
+        app.refresh_installed().unwrap();
+
+        smart_action(&mut app, "python".to_string());
+
+        match &app.modal {
+            Modal::ToolchainMenu { name, .. } => assert_eq!(name, "python"),
+            _ => panic!("expected ToolchainMenu modal"),
+        }
+        let items = toolchain_menu_items(&app, "python", "3.12.4");
+        assert!(items.contains(&"Выбрать другую версию"));
+        assert!(items.contains(&"Удалить установленную версию"));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn profile_create_and_menu_actions_work() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = temp_home("profiles");
+        std::env::set_var("FASTINIT_HOME", &home);
+
+        let mut app = App::new().unwrap();
+        Profile::create("dev").unwrap();
+        app.reload_profiles().unwrap();
+        assert!(app.profiles.contains(&"dev".to_string()));
+
+        let key = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
+        handle_profile_menu_key(&mut app, key(KeyCode::Enter), "dev".into(), 0).unwrap();
+        assert_eq!(app.config.default_profile, "dev");
+
+        // "Add toolchain" -> pick "python" -> pick its version.
+        app.modal = Modal::ProfileMenu {
+            profile: "dev".into(),
+            selected: 1,
+        };
+        handle_profile_menu_key(&mut app, key(KeyCode::Enter), "dev".into(), 1).unwrap();
+        let items = match &app.modal {
+            Modal::PickTool { items, .. } => items.clone(),
+            other => panic!("expected PickTool, got {:?}", std::mem::discriminant(other)),
+        };
+        assert!(items.contains(&"python".to_string()));
+        let index = items.iter().position(|i| i == "python").unwrap();
+        handle_pick_tool_key(
+            &mut app,
+            key(KeyCode::Enter),
+            "dev".into(),
+            PickMode::AddToolchain,
+            items,
+            index,
+        )
+        .unwrap();
+        let versions = match &app.modal {
+            Modal::PickVersion { versions, .. } => versions.clone(),
+            _ => panic!("expected PickVersion"),
+        };
+        handle_pick_version_key(
+            &mut app,
+            key(KeyCode::Enter),
+            "dev".into(),
+            "python".into(),
+            versions,
+            0,
+        )
+        .unwrap();
+        let profile = Profile::load("dev").unwrap().unwrap();
+        assert_eq!(profile.toolchains.len(), 1);
+        assert_eq!(profile.toolchains[0].name, "python");
+
+        // Delete the profile and make sure the config is repaired.
+        handle_profile_menu_key(&mut app, key(KeyCode::Enter), "dev".into(), 5).unwrap();
+        assert!(matches!(app.modal, Modal::ConfirmDeleteProfile { .. }));
+        Profile::delete_and_fix_config("dev").unwrap();
+        app.config = Config::load().unwrap();
+        app.reload_profiles().unwrap();
+        assert!(!app.profiles.contains(&"dev".to_string()));
+        assert_ne!(app.config.default_profile, "dev");
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    // ---------------------------------------------------------------
+    // Screenshot fixtures
+    //
+    // `cargo test -p fastinit-tui dump_screens -- --ignored`
+    // renders the real ratatui frames to target/screenshots/*.json.
+    // `python scripts/render-screenshots.py` turns them into the PNGs
+    // used by readme.md. Run both after changing the UI.
+    // ---------------------------------------------------------------
+
+    fn color_json(color: Color) -> serde_json::Value {
+        use serde_json::Value;
+        match color {
+            Color::Rgb(r, g, b) => serde_json::json!([r, g, b]),
+            Color::Reset => Value::Null,
+            Color::Black => serde_json::json!([0, 0, 0]),
+            Color::Red => serde_json::json!([205, 49, 49]),
+            Color::Green => serde_json::json!([13, 188, 121]),
+            Color::Yellow => serde_json::json!([229, 229, 16]),
+            Color::Blue => serde_json::json!([36, 114, 200]),
+            Color::Magenta => serde_json::json!([188, 63, 188]),
+            Color::Cyan => serde_json::json!([17, 168, 205]),
+            Color::Gray => serde_json::json!([229, 229, 229]),
+            Color::DarkGray => serde_json::json!([102, 102, 102]),
+            Color::LightRed => serde_json::json!([241, 76, 76]),
+            Color::LightGreen => serde_json::json!([35, 209, 139]),
+            Color::LightYellow => serde_json::json!([245, 245, 67]),
+            Color::LightBlue => serde_json::json!([59, 142, 234]),
+            Color::LightMagenta => serde_json::json!([214, 112, 214]),
+            Color::LightCyan => serde_json::json!([41, 184, 219]),
+            Color::White => serde_json::json!([255, 255, 255]),
+            Color::Indexed(_) => Value::Null,
+        }
+    }
+
+    fn fixture_app(home: &PathBuf) -> App {
+        std::env::set_var("FASTINIT_HOME", home);
+
+        // Fixed content for deterministic screenshots: no real probes, no
+        // machine-specific paths. The real screens are still rendered by
+        // `draw()`; only the data behind them is staged.
+        let mut config = Config::load().unwrap();
+        config.onboarding_done = true;
+        config.default_profile = "web".into();
+        config.save().unwrap();
+
+        // Profiles first: App::new() ensures a default profile only when the
+        // profile directory is empty.
+        let mut web = Profile {
+            name: "web".into(),
+            toolchains: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+        };
+        web.add_toolchain("node", "20.11.0");
+        web.add_toolchain("deno", "1.46.0");
+        web.add_toolchain("bun", "1.1.30");
+        web.set_env("NODE_ENV", "development").unwrap();
+        web.save().unwrap();
+
+        let mut python_dev = Profile {
+            name: "python-dev".into(),
+            toolchains: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+        };
+        python_dev.add_toolchain("python", "3.12.4");
+        python_dev.add_toolchain("uv", "0.4.25");
+        python_dev.set_env("UV_CACHE_DIR", "~/.cache/uv").unwrap();
+        python_dev.save().unwrap();
+        Profile::create_empty("default").unwrap();
+
+        let mut app = App::new().unwrap();
+        app.onboarding = None;
+        app.config = Config::load().unwrap();
+
+        let python_url = app
+            .registry
+            .get("python")
+            .and_then(|r| r.asset_for_platform("3.12.4", current_platform()))
+            .map(|a| a.url.clone())
+            .unwrap_or_default();
+        let deno_url = app
+            .registry
+            .get("deno")
+            .and_then(|r| r.asset_for_platform("1.46.0", current_platform()))
+            .map(|a| a.url.clone())
+            .unwrap_or_default();
+
+        let python_sha = "a1".repeat(32);
+        let deno_sha = "b2".repeat(32);
+        app.db
+            .insert_toolchain(
+                "node",
+                "20.11.0",
+                r"C:\Users\dev\.fastinit\toolchains\node\20.11.0",
+                &"c3".repeat(32),
+            )
+            .unwrap();
+        app.db
+            .insert_toolchain(
+                "python",
+                "3.12.4",
+                r"C:\Users\dev\.fastinit\toolchains\python\3.12.4",
+                &python_sha,
+            )
+            .unwrap();
+        app.db
+            .insert_blob(&python_sha, &python_url, 28_000_000)
+            .unwrap();
+        app.db.insert_blob(&deno_sha, &deno_url, 42_000_000).unwrap();
+        for sha in [&python_sha, &deno_sha] {
+            let path = app.cache.blob_path(sha);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"fixture-blob").unwrap();
+        }
+
+        app.probes = app
+            .registry
+            .iter()
+            .map(|recipe| {
+                let name = recipe.meta.name.clone();
+                let (status, found_version, found_path, hint) = match name.as_str() {
+                    "node" => (
+                        Status::Ok,
+                        Some("20.11.0".to_string()),
+                        Some(r"C:\Users\dev\.fastinit\toolchains\node\20.11.0\node.exe".into()),
+                        "Найдено в fastinit",
+                    ),
+                    "python" => (
+                        Status::Ok,
+                        Some("3.12.4".to_string()),
+                        Some(r"C:\Users\dev\.fastinit\toolchains\python\3.12.4\python.exe".into()),
+                        "Найдено в fastinit",
+                    ),
+                    "git" => (
+                        Status::Ok,
+                        Some("2.44.0".to_string()),
+                        Some(r"C:\Program Files\Git\cmd\git.exe".into()),
+                        "Найдено в системе",
+                    ),
+                    "uv" => (
+                        Status::Outdated,
+                        Some("0.3.0".to_string()),
+                        Some(r"C:\Users\dev\.local\bin\uv.exe".into()),
+                        "Найдено в системе",
+                    ),
+                    _ => (Status::Missing, None, None, "Не найдено. Можно установить."),
+                };
+                ProbeResult {
+                    name,
+                    display_name: recipe.meta.display_name.clone(),
+                    description: recipe.meta.description.clone(),
+                    found_version,
+                    found_path,
+                    status,
+                    recommended_version: recipe.latest_version().map(|s| s.to_string()),
+                    friendly_hint: Some(hint.to_string()),
+                }
+            })
+            .collect();
+
+        app.log.clear();
+        for line in [
+            "Добро пожаловать в fastinit!",
+            "→ Устанавливаем node@20.11.0",
+            "✅ node@20.11.0: 20.11.0 установлен (C:\\Users\\dev\\.fastinit\\toolchains\\node\\20.11.0)",
+            "💾 python@3.12.4: закешировано (28.0 MB)",
+            "Проверка завершена.",
+        ] {
+            app.push_log(line.to_string());
+        }
+
+        app.refresh_cache().unwrap();
+        app.refresh_installed().unwrap();
+        app.reload_profiles().unwrap();
+        app.profiles_selected = app
+            .profiles
+            .iter()
+            .position(|name| name == "web")
+            .unwrap_or(0);
+        app
+    }
+
+    fn write_screen_dump(app: &App, name: &str, dir: &std::path::Path) {
+        use ratatui::backend::TestBackend;
+        let width = 120u16;
+        let height = 36u16;
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+
+        let mut cells = Vec::with_capacity((width as usize) * (height as usize));
+        for y in 0..height {
+            for x in 0..width {
+                let cell = &buffer[(x, y)];
+                cells.push(serde_json::json!({
+                    "x": x,
+                    "y": y,
+                    "s": cell.symbol(),
+                    "fg": color_json(cell.fg),
+                    "bg": color_json(cell.bg),
+                    "mod": cell.modifier.bits(),
+                }));
+            }
+        }
+        let doc = serde_json::json!({
+            "name": name,
+            "width": width,
+            "height": height,
+            "cells": cells,
+        });
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join(format!("{name}.json")),
+            serde_json::to_string(&doc).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    #[ignore = "writes screenshot fixtures to target/screenshots"]
+    fn dump_screens() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = temp_home("screens");
+        let mut app = fixture_app(&home);
+
+        let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("screenshots");
+
+        let node_index = app
+            .probes
+            .iter()
+            .position(|p| p.name == "node")
+            .unwrap_or(0);
+
+        app.screen = Screen::Dashboard;
+        app.dashboard_selected = node_index;
+        app.modal = Modal::None;
+        write_screen_dump(&app, "dashboard", &out_dir);
+
+        app.modal = Modal::ToolchainMenu {
+            name: "node".into(),
+            version: "20.11.0".into(),
+            selected: 1,
+        };
+        write_screen_dump(&app, "toolchain-actions", &out_dir);
+
+        app.modal = Modal::VersionPicker {
+            name: "python".into(),
+            selected: 0,
+        };
+        write_screen_dump(&app, "version-picker", &out_dir);
+
+        app.modal = Modal::None;
+        app.screen = Screen::Profiles;
+        write_screen_dump(&app, "profiles", &out_dir);
+
+        app.modal = Modal::ProfileMenu {
+            profile: "web".into(),
+            selected: 1,
+        };
+        write_screen_dump(&app, "profile-menu", &out_dir);
+
+        app.modal = Modal::None;
+        app.screen = Screen::Cache;
+        app.cache_selected = 0;
+        write_screen_dump(&app, "cache", &out_dir);
+
+        app.screen = Screen::Toolchains;
+        app.toolchains_selected = app
+            .recipe_names
+            .iter()
+            .position(|name| name == "python")
+            .unwrap_or(0);
+        write_screen_dump(&app, "toolchains", &out_dir);
+
+        app.screen = Screen::Settings;
+        app.settings_selected = 0;
+        write_screen_dump(&app, "settings", &out_dir);
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

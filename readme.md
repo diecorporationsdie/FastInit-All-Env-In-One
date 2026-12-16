@@ -12,7 +12,7 @@
 ### ⚡ Один запуск. Всё окружение готово. ⚡
 
 **Локальный инициализатор тулчейнов с киберпанк-UI.**
-Python, Node, Go, Rust, Deno, Bun, Zig — за одну команду.
+Python, Node, Go, Deno, Bun, Zig, CMake, Ninja, Git, uv, Android cmdline-tools — за одну команду.
 Без sudo. Без мусора в системе. Без интернета после первого запуска.
 
 [![Rust](https://img.shields.io/badge/Rust-1.80+-000000?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
@@ -21,6 +21,10 @@ Python, Node, Go, Rust, Deno, Bun, Zig — за одну команду.
 [![Version](https://img.shields.io/badge/Version-0.1.0-b4ff39?style=for-the-badge)](#)
 
 </div>
+
+---
+
+![fastinit — экран Dashboard](assets/screenshots/dashboard.png)
 
 ---
 
@@ -34,7 +38,22 @@ Python, Node, Go, Rust, Deno, Bun, Zig — за одну команду.
 - 📦 **Доинсталлирует** недостающее в изолированную папку `~/.fastinit/`
 - 💾 **Кеширует по SHA-256** — повторные установки мгновенные
 - 🧩 **Изолирует окружение** через `PATH` и env-переменные
-- 🎨 **Показывает красивый UI** — TUI в терминале или GUI на десктопе
+- 🎨 **Показывает красивый UI** — TUI в терминале (ratatui)
+
+---
+
+## 📸 Как это выглядит
+
+| | |
+|---|---|
+| ![Действия для уже скачанного тулчейна](assets/screenshots/toolchain-actions.png) | ![Профили](assets/screenshots/profiles.png) |
+| **Enter на уже скачанном** — модалка: переустановить из кеша, закешировать, выбрать другую версию, удалить | **Профили** — активный помечен ★, видно env и подсказку активации |
+| ![Управление профилем](assets/screenshots/profile-menu.png) | ![Кеш](assets/screenshots/cache.png) |
+| **Управление профилем** — активировать, добавить/удалить тулчейн, задать env, переименовать, удалить | **Кеш** — content-addressed блобы, размер, кто использует, GC и очистка |
+| ![Выбор версии](assets/screenshots/version-picker.png) | ![Тулчейны](assets/screenshots/toolchains.png) |
+| **Выбор другой версии** — все версии из рецепта, 💾 в кеше, ✓ установлена | **Тулчейны** — те же действия, что и в Dashboard |
+
+Скриншоты — реальные кадры ratatui; как их пересобрать, см. [«Скриншоты в README»](#-скриншоты-в-readme).
 
 ---
 
@@ -60,17 +79,17 @@ fastinit.sh fasty
 fastinit.sh fasty
 ```
 
-Программа сама определит среду — **GUI** на десктопе, **TUI** в терминале, **plain-text** в CI — и запустит подходящий интерфейс.
+Программа сама определит среду — **TUI** в терминале, **plain-text** в CI/не-интерактивном запуске — и запустит подходящий интерфейс. Флаг `--ui tui|plain` позволяет выбрать явно.
 
-### 📦 12 встроенных тулчейнов
+### 📦 11 встроенных тулчейнов
 
 | | | | |
 |---|---|---|---|
-| 🐍 **Python** | 🟢 **Node.js** | 🔵 **Go** | 🦀 **Rust** |
+| 🐍 **Python** | 🟢 **Node.js** | 🔵 **Go** | 🦀 **Rust** *(рецепт можно добавить)* |
 | 🦕 **Deno** | 🥟 **Bun** | ⚡ **Zig** | 🔧 **CMake** |
 | 🥷 **Ninja** | 📦 **Git** | 🐍 **uv** | 📱 **Android cmdline-tools** |
 
-Все рецепты — с проверкой SHA-256.
+Рецепты с проверкой SHA-256 (встроенные версии пока используют `PLACEHOLDER` и скачиваются с предупреждением — заполните хеши перед публикацией).
 
 ### ➕ Свои тулчейны за секунду
 
@@ -134,12 +153,46 @@ eval "$(fastinit profile env rust-web)"
 | ✅ в системе + ❌ нет в кеше | `Скачиваем в кеш (без установки)` |
 | ❌ нет в системе | `Устанавливаем в ~/.fastinit/` |
 
+Если тулчейн уже скачан (установлен или лежит в кеше), **Enter** открывает модалку действий:
+установить / переустановить из кеша, закешировать без установки, выбрать другую версию из
+рецепта или удалить установленную версию.
+
+### 🧑‍💻 Профили в UI
+
+В разделе **Profiles** нажмите **n**, чтобы создать профиль, и **Enter** (или **m**) на
+существующем, чтобы открыть меню управления: сделать активным, добавить/удалить тулчейн,
+задать переменную окружения, переименовать или удалить профиль.
+
+### 📦 Переносной инсталлер (bundle)
+
+```bash
+fastinit bundle create            # ~/.fastinit/bundles/fastinit-bundle-<ts>.zip
+fastinit bundle create -o D:\dist\fastinit-bundle.zip
+fastinit bundle list
+```
+
+Внутри — бинарь, кеш, тулчейны, профили, рецепты, группы, консистентный снимок БД и
+`install.sh` / `install.ps1`. На другой машине: распаковать и запустить установщик —
+дальше всё работает без интернета.
+
+### 🗂️ Группы тулчейнов
+
+```bash
+fastinit group list
+fastinit group show webdev
+fastinit group check webdev
+fastinit group install webdev
+fastinit group cache webdev
+fastinit group create my-stack
+fastinit group add my-stack cmake
+fastinit group delete my-stack
+```
+
 ### 🎨 Киберпанк-UI
 
 - Тёмная палитра: `#0a0e1a` / cyan `#00ffe0` / magenta `#ff2d95` / lime `#b4ff39`
 - Моноширинный шрифт, неоновые рамки, glitch-эффекты
-- **Один и тот же UI** — в GUI (Tauri) и в TUI (ratatui)
-- 4 экрана: Dashboard, Profiles, Toolchains, Settings
+- **6 экранов**: Groups, Dashboard, Toolchains, Profiles, Cache, Settings
 - **Онбординг** при первом запуске — 3 шага, можно пропустить
 - **Все ошибки — на человеческом языке**, без стектрейсов
 
@@ -179,6 +232,9 @@ cargo build --release
 ./target/release/fastinit fasty
 ```
 
+> `cargo build --release` поднимает patch-версию воркспейса, если исходники
+> изменились с прошлой релизной сборки. Подробнее — [Версионирование](#-версионирование).
+
 ---
 
 ## 🎮 Использование
@@ -192,18 +248,26 @@ fastinit fasty
 | Клавиша | Действие |
 |---|---|
 | `Tab` / `Shift+Tab` | Переключить раздел |
-| `1`–`4` | Перейти на раздел (Dashboard / Profiles / Toolchains / Settings) |
+| `1`–`6` | Перейти на раздел (Groups / Dashboard / Toolchains / Profiles / Cache / Settings) |
 | `↑` / `↓` или `j` / `k` | Навигация |
 | `Enter` | Умное действие (установить / кешировать / ничего) |
+| `n` / `m` | Профили: создать / открыть меню управления |
 | `r` | Перепроверить систему |
 | `Esc` | Назад / отмена |
 | `q` | Выход |
+
+На экране **Cache**: `Enter`/`Del` — удалить выбранный блоб, `g` — GC неиспользуемых,
+`x` — очистить неиспользуемые, `b` — собрать переносной инсталлер.
 
 ### CLI
 
 ```bash
 # Проверить, что есть в системе
 fastinit check
+
+# Версия и окружение
+fastinit --version
+fastinit info
 
 # Установить всё отсутствующее
 fastinit install
@@ -227,6 +291,12 @@ fastinit add "deno=https://github.com/denoland/deno"
 fastinit profile create dev
 fastinit profile add dev python
 fastinit profile add dev node
+fastinit profile set-env dev RUST_LOG debug
+fastinit profile unset-env dev RUST_LOG
+fastinit profile list
+fastinit profile show dev
+fastinit profile rename dev backend
+fastinit profile delete backend
 fastinit profile env dev
 fastinit profile use dev
 
@@ -261,11 +331,32 @@ fastinit recipes remove mytool
 ├── recipes/                   # пользовательские рецепты
 │   └── deno.toml
 ├── downloads/                 # временный стейджинг
-├── fastinit.db                # SQLite
+├── fastinit.db                # SQLite (кеш, установленные тулчейны)
+├── groups/                    # пользовательские группы
+├── bundles/                   # собранные переносные инсталлеры
 └── config.toml                # настройки
 ```
 
-**Система не тронута.** Удалить всё = `rm -rf ~/.fastinit`.
+**Система не тронута.** Удалить всё = `rm -rf ~/.fastinit` (или просто удалите
+каталог, который печатает `fastinit info`).
+
+### Где лежат данные
+
+По умолчанию — `~/.fastinit`. Если этот каталог нельзя создать или в него
+нельзя писать (политики, перенесённый профиль, блокировка антивирусом), fastinit
+по очереди пробует:
+
+1. `~/.fastinit`
+2. `%LOCALAPPDATA%\fastinit` (Linux/macOS: `~/.local/share/fastinit`)
+3. `fastinit-data` рядом с исполняемым файлом — портативный режим
+4. `fastinit-data` во временном каталоге
+
+Первый доступный на запись каталог становится домашним. Фактический путь всегда
+виден в `fastinit info` и на экране **Settings** в TUI. Переопределить можно
+переменной `FASTINIT_HOME`.
+
+Если ни один каталог недоступен, fastinit не падает молча: он печатает причину
+по каждому проверенному пути и ждёт Enter, чтобы окно не закрылось.
 
 ---
 
@@ -329,7 +420,6 @@ fastinit add "deno=https://github.com/denoland/deno"
 ## 🛠️ Технологии
 
 - **Язык:** Rust 1.80+
-- **GUI:** Tauri 2 + Svelte 5 + TypeScript
 - **TUI:** ratatui + crossterm
 - **HTTP:** reqwest (rustls, без OpenSSL)
 - **БД:** rusqlite (bundled SQLite)
@@ -341,15 +431,80 @@ fastinit add "deno=https://github.com/denoland/deno"
 
 ---
 
+## 🔖 Версионирование
+
+Версия живёт в одном месте — `[workspace.package] version` в корневом `Cargo.toml`.
+Все крейты наследуют её через `version.workspace = true`, а код читает
+`fastinit_core::VERSION`, поэтому `--version`, `fastinit info`, `VERSION` внутри
+bundle и `User-Agent` HTTP-запросов всегда совпадают.
+
+### Автоувеличение при `--release`
+
+```bash
+cargo build              # debug: версия не меняется
+cargo build --release    # release: patch +1, если исходники изменились
+```
+
+Как это работает:
+
+1. `crates/core/build.rs` собирается раньше остальных крейтов.
+2. В release-профиле он считает отпечаток дерева (пути, размеры, mtime всех
+   файлов вне `target/`, `.git`, `node_modules`).
+3. Если отпечаток отличается от прошлого раза — поднимает patch в
+   `[workspace.package] version` (`0.1.0` → `0.1.1`) и сохраняет состояние в
+   `target/fastinit/version-bump.state`.
+4. Новая версия пробрасывается в код через `cargo:rustc-env=FASTINIT_VERSION`
+   (cargo фиксирует `CARGO_PKG_VERSION` до запуска build-скриптов, поэтому
+   напрямую его использовать нельзя).
+
+Повторная сборка без правок версию **не** двигает — иначе patch рос бы на каждом
+`cargo build --release`.
+
+```bash
+cargo build --release                      # 0.1.0 -> 0.1.1
+cargo build --release                      # без изменений: остаётся 0.1.1
+$EDITOR crates/core/src/lib.rs
+cargo build --release                      # 0.1.1 -> 0.1.2
+```
+
+| Переменная | Действие |
+|---|---|
+| `FASTINIT_SKIP_VERSION_BUMP=1` | не трогать версию |
+| `FASTINIT_VERSION_BUMP=major` | `1.2.3` → `2.0.0` |
+| `FASTINIT_VERSION_BUMP=minor` | `1.2.3` → `1.3.0` |
+| `FASTINIT_VERSION_BUMP=patch` | `1.2.3` → `1.2.4` (по умолчанию) |
+
+Версию можно поднять и вручную — просто поправьте `version` в корневом
+`Cargo.toml`: отпечаток не учитывает сам манифест, поэтому следующий
+`cargo build --release` не станет спорить с вашей правкой.
+
+### Иконка Windows
+
+`crates/cli/build.rs` встраивает `assets/icon.ico` в `.exe`. Компилятор ресурсов
+подбирается автоматически, и каждый вызывается со своими аргументами:
+
+| Компилятор | Аргументы | Приоритет |
+|---|---|---|
+| `rc.exe` из Windows SDK | `/nologo /fo out.res in.rc` | 1 |
+| `rc.exe` / `llvm-rc.exe` из `PATH` | `/nologo /fo …` | 2 |
+| `windres` (MinGW) | `--input in.rc --output out.res --output-format=coff` | 3 |
+
+`windres` идёт последним: 32-битный объект из `C:\mingw32` не слинкуется с
+64-битным MSVC-линкером, поэтому при возможности выбирается версия из
+`C:\mingw64`. Если компилятор не найден, сборка проходит без иконки — это
+предупреждение, а не ошибка.
+
+---
+
 ## 🗺️ Roadmap
 
 - [x] M1 — Core CLI (check / install / list / cache)
-- [x] M2 — 12 встроенных рецептов
+- [x] M2 — 11 встроенных рецептов
 - [x] M3 — `add` пользовательских тулчейнов
 - [x] M4 — Profiles + Shell-интеграция (5 шеллов)
 - [x] M5 — TUI с киберпанк-стилем
 - [ ] M6 — GUI (Tauri + Svelte)
-- [ ] M7 — Автоопределение среды + bootstrap-обёртки
+- [x] M7 — Автоопределение среды + bootstrap-обёртки
 - [ ] M8 — Полировка, README, CI-матрица
 
 ---
@@ -369,6 +524,31 @@ cargo test
 - ✅ `cargo clippy --all-targets -- -D warnings`
 - ✅ `cargo fmt --check`
 - ✅ `cargo test --all`
+
+### 🧱 Структура кода
+
+| Крейт | Что внутри |
+|---|---|
+| `crates/core` | рецепты, кеш, установка, профили, группы, bundle, БД |
+| `crates/cli` | бинарь `fastinit` (clap), встраивание иконки |
+| `crates/tui` | интерактивный UI на ratatui |
+| `crates/build-support` | общий код build-скриптов: bump версии и иконка |
+
+`fastinit-build` — не runtime-библиотека: он подключается только через
+`[build-dependencies]` и намеренно не имеет внешних зависимостей, иначе
+build-скрипты тянули бы сетевые крейты в сборку.
+
+### 📸 Скриншоты в README
+
+Скриншоты в `assets/screenshots/` — настоящие кадры ratatui (`draw()`), а не мокапы.
+После изменения UI пересоберите их:
+
+```bash
+cargo test -p fastinit-tui dump_screens -- --ignored   # кадры -> target/screenshots/*.json
+python scripts/render-screenshots.py                   # JSON -> assets/screenshots/*.png
+```
+
+Рендерер использует Pillow и Cascadia Mono / Consolas (или DejaVu Sans Mono на Linux).
 
 ---
 

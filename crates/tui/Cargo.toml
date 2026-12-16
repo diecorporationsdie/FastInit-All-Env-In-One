@@ -11,3 +11,6 @@ tokio.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
 arboard.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

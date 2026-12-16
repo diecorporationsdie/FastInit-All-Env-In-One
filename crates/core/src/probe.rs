@@ -75,10 +75,14 @@ pub async fn probe_recipe(recipe: &Recipe) -> ProbeResult {
         },
         Some((ver_opt, path)) => {
             let status = match (&ver_opt, &probe.min_version) {
-                (Some(v), Some(min)) if version_lt(v, min) => Status::Outdated,
+                (Some(v), Some(min))
+                    if crate::recipe::version_cmp(v, min) == std::cmp::Ordering::Less =>
+                {
+                    Status::Outdated
+                }
                 _ => Status::Ok,
             };
-            let hint = if path.contains(".fastinit") {
+            let hint = if is_in_fastinit(&path) {
                 "Найдено в fastinit".to_string()
             } else {
                 "Найдено в системе".to_string()
@@ -198,7 +202,15 @@ fn find_in_toolchain(program: &str, tool_name: &str) -> Option<PathBuf> {
         .map(|e| e.path())
         .filter(|p| p.is_dir())
         .collect();
-    versions.sort();
+    versions.sort_by(|a, b| {
+        let name = |p: &PathBuf| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        crate::recipe::version_cmp(&name(a), &name(b))
+    });
     versions.reverse();
 
     for dir in &versions {
@@ -263,16 +275,12 @@ fn extract_version(text: &str, pattern: &str) -> Option<String> {
     caps.get(1).map(|m| m.as_str().to_string())
 }
 
-fn version_lt(a: &str, b: &str) -> bool {
-    let a_parts: Vec<u32> = a.split('.').filter_map(|s| s.parse().ok()).collect();
-    let b_parts: Vec<u32> = b.split('.').filter_map(|s| s.parse().ok()).collect();
-    for (x, y) in a_parts.iter().zip(b_parts.iter()) {
-        if x < y {
+fn is_in_fastinit(path: &str) -> bool {
+    if let Ok(home) = paths::fastinit_home() {
+        if let Ok(rel) = std::path::Path::new(path).strip_prefix(&home) {
+            let _ = rel;
             return true;
         }
-        if x > y {
-            return false;
-        }
     }
-    a_parts.len() < b_parts.len()
+    path.contains(".fastinit")
 }

@@ -94,6 +94,14 @@ struct BundleEntry {
     mode: u32,
 }
 
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 enum EntrySource {
     File(PathBuf),
     Bytes(Vec<u8>),
@@ -119,10 +127,17 @@ impl BundleEntry {
         }
     }
 
-    fn read_bytes(&self) -> Result<Vec<u8>> {
+    fn size(&self) -> Result<u64> {
         match &self.source {
-            EntrySource::File(p) => Ok(fs::read(p)?),
-            EntrySource::Bytes(b) => Ok(b.clone()),
+            EntrySource::File(p) => Ok(fs::metadata(p)?.len()),
+            EntrySource::Bytes(b) => Ok(b.len() as u64),
+        }
+    }
+
+    fn reader(&self) -> Result<Box<dyn Read + '_>> {
+        match &self.source {
+            EntrySource::File(p) => Ok(Box::new(fs::File::open(p)?)),
+            EntrySource::Bytes(b) => Ok(Box::new(std::io::Cursor::new(b.as_slice()))),
         }
     }
 }
@@ -179,6 +194,8 @@ pub fn create_bundle(db: &Db, options: BundleOptions) -> Result<BundleReport> {
         fs::create_dir_all(parent)?;
     }
 
+    // Collect first, then write; keep the temp DB cleanup guaranteed.
+
     let mut entries: Vec<BundleEntry> = Vec::new();
 
     // Binary
@@ -218,16 +235,28 @@ pub fn create_bundle(db: &Db, options: BundleOptions) -> Result<BundleReport> {
         (0, 0)
     };
 
-    for fname in ["config.toml", "fastinit.db"] {
-        let p = fastinit_home.join(fname);
-        if p.exists() {
-            entries.push(BundleEntry::from_file(
-                &p,
-                format!("fastinit/{}", fname),
-                0o644,
-            )?);
-        }
+    let config_path = fastinit_home.join("config.toml");
+    if config_path.exists() {
+        entries.push(BundleEntry::from_file(
+            &config_path,
+            "fastinit/config.toml".into(),
+            0o644,
+        )?);
     }
+    // Snapshot the database instead of copying the live file: committed pages
+    // may still be in the journal, and the copy would be inconsistent.
+    let db_dest = fastinit_home.join("bundles").join(format!(
+        ".fastinit-db-{}-{}.tmp",
+        timestamp,
+        std::process::id()
+    ));
+    db.backup_to(&db_dest)?;
+    let _db_guard = TempFileGuard(db_dest.clone());
+    entries.push(BundleEntry::from_file(
+        &db_dest,
+        "fastinit/fastinit.db".into(),
+        0o644,
+    )?);
 
     let (profiles, _) = collect_dir(
         &fastinit_home.join("profiles"),
@@ -261,13 +290,13 @@ pub fn create_bundle(db: &Db, options: BundleOptions) -> Result<BundleReport> {
         0o644,
     ));
     entries.push(BundleEntry::from_bytes(
-        format!("fastinit bundle {}\n", env!("CARGO_PKG_VERSION")).into_bytes(),
+        format!("fastinit bundle {}\n", crate::VERSION).into_bytes(),
         "VERSION".into(),
         0o644,
     ));
 
     let manifest = BundleManifest {
-        fastinit_version: env!("CARGO_PKG_VERSION").to_string(),
+        fastinit_version: crate::VERSION.to_string(),
         created_at: timestamp.clone(),
         platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
         format: format!("{:?}", format),
@@ -425,41 +454,65 @@ fn is_executable(path: &Path) -> bool {
 }
 
 fn write_tar_gz(path: &Path, entries: &[BundleEntry]) -> Result<()> {
-    let file = fs::File::create(path).with_context(|| format!("Создание {}", path.display()))?;
+    let tmp_path = bundle_tmp_path(path);
+    let file = fs::File::create(&tmp_path).with_context(|| format!("Создание {}", tmp_path.display()))?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = tar::Builder::new(encoder);
 
     for entry in entries {
-        let data = entry.read_bytes()?;
+        let size = entry.size()?;
         let mut header = tar::Header::new_gnu();
-        header.set_size(data.len() as u64);
+        header.set_size(size);
         header.set_mode(entry.mode);
         header.set_mtime(current_unix_time());
         header.set_cksum();
+        let mut reader = entry.reader()?;
         builder
-            .append_data(&mut header, &entry.dest_path, data.as_slice())
+            .append_data(&mut header, &entry.dest_path, &mut reader)
             .with_context(|| format!("Добавление {} в архив", entry.dest_path))?;
     }
 
     let encoder = builder.into_inner().context("Завершение tar")?;
-    encoder.finish().context("Завершение gzip")?;
+    let mut file = encoder.finish().context("Завершение gzip")?;
+    file.flush()?;
+    drop(file);
+    finish_bundle_tmp(&tmp_path, path)?;
     Ok(())
 }
 
 fn write_zip(path: &Path, entries: &[BundleEntry]) -> Result<()> {
-    let file = fs::File::create(path).with_context(|| format!("Создание {}", path.display()))?;
+    let tmp_path = bundle_tmp_path(path);
+    let file = fs::File::create(&tmp_path).with_context(|| format!("Создание {}", tmp_path.display()))?;
     let mut zip = zip::ZipWriter::new(file);
 
     for entry in entries {
-        let data = entry.read_bytes()?;
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .unix_permissions(entry.mode);
         zip.start_file(&entry.dest_path, opts)
             .with_context(|| format!("Добавление {} в архив", entry.dest_path))?;
-        zip.write_all(&data)?;
+        let mut reader = entry.reader()?;
+        std::io::copy(&mut reader, &mut zip)?;
     }
     zip.finish().context("Завершение zip")?;
+    finish_bundle_tmp(&tmp_path, path)?;
+    Ok(())
+}
+
+fn bundle_tmp_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(".tmp-{}", std::process::id()));
+    path.with_file_name(name)
+}
+
+fn finish_bundle_tmp(tmp: &Path, dest: &Path) -> Result<()> {
+    if dest.exists() {
+        fs::remove_file(dest).with_context(|| format!("Замена {}", dest.display()))?;
+    }
+    fs::rename(tmp, dest).with_context(|| format!("Сохранение {}", dest.display()))?;
     Ok(())
 }
 
